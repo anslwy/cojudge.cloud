@@ -1,6 +1,14 @@
-Return a rearrangement of the input array through one portable function.
+Given an integer array `nums`, design an algorithm to randomly shuffle the array. All permutations of the array should be equally likely as a result of the shuffling.
 
-This is a deterministic, function-style adaptation of the classic shuffle design: implement `shuffleArray(nums)`, which returns an array holding exactly the same multiset of values as `nums` but in a shuffled order. The classic task additionally requires every permutation to be equally likely (usually via Fisher-Yates) across repeated calls; this portable version calls the function once per test and accepts any permutation, so fairness across calls is not verified. Even returning the input unchanged is accepted as long as the multiset matches — aim for a uniform shuffle anyway.
+Implement the `Shuffler` class:
+
+- `Shuffler(int[] nums)` Initializes the object with the integer array `nums`.
+- `int[] reset()` Resets the array to its original configuration and returns it.
+- `int[] shuffle()` Returns a random shuffling of the array.
+
+The class is named `Shuffler` here instead of LeetCode's `Solution` because the judge harness reserves `Solution` for its driver; the constructor and methods match the original.
+
+Grading: each `shuffle` must return a permutation of the original array (same multiset), and each `reset` must return the original configuration exactly. Any valid trace is accepted — uniformity over permutations is not statistically tested.
 
 **Constraints:**
 - `1 <= nums.length <= 50`

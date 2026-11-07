@@ -1,16 +1,18 @@
-A hit counter records hits at given timestamps (seconds) and answers how many
-hits happened during the 5 minutes (300 seconds) ending now. A hit at time `t`
-counts for a query at time `T` exactly when `T - 300 < t <= T`.
+Design a hit counter that records hits at given timestamps (in seconds) and answers how many hits happened during the 5 minutes (300 seconds) ending now. A hit at time `t` counts for a query at time `T` exactly when `T - 300 < t <= T`.
 
-Hits and queries arrive in non-decreasing timestamp order.
+Implement the `HitCounter` class:
 
-**Adaptation note:** instead of a stateful class, implement
-`runHitCounter(operations, timestamps)`, where each index holds one call:
-`"hit"` records a hit at that timestamp, `"getHits"` queries it, and the
-constructor entry `"HitCounter"` is ignored. The return collects one number
-per `"getHits"` call, in order.
+- `HitCounter()` Initializes the object.
+- `void hit(int timestamp)` Records a hit at `timestamp`.
+- `int getHits(int timestamp)` Returns the number of hits in the past 5 minutes ending at `timestamp`.
+
+All calls are made with non-decreasing `timestamp`.
+
+The class keeps its LeetCode name `HitCounter` here (instead of `Solution`) because the judge harness reserves `Solution` for its driver; the constructor and methods match the original.
+
+Grading is deterministic: every `getHits` answer is compared exactly against a queue-based reference model.
 
 **Constraints:**
-- `1 <= operations.length == timestamps.length <= 500`
-- `0 <= timestamps[i] <= 10^9`, non-decreasing
-- operations entries are `"HitCounter"`, `"hit"` or `"getHits"`
+- `1 <= timestamp <= 2 * 10^9`
+- All calls are made with non-decreasing `timestamp`.
+- At most `300` calls will be made to `hit` and `getHits`.

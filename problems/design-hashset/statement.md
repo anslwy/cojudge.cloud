@@ -1,12 +1,15 @@
-Create a set of distinct keys from scratch without relying on any ready-made hash table facility.
+Design a HashSet without using any built-in hash table libraries.
 
-Work is driven by a recorded script: `operations[i]` names one of `MyHashSet`, `add`, `remove`, or `contains`, while the parallel entry `values[i]` gives the key for `add`, `remove`, and `contains` (it is disregarded for the `MyHashSet` construction step).
+Implement the `MyHashSet` class:
 
-Collect one number per `contains` — `1` when the key is present and `0` when it is absent — preserving the order in which those checks appear. Construction, `add`, and `remove` contribute no entries to the collected output.
+- `MyHashSet()` Initializes the `MyHashSet` object.
+- `void add(int key)` Inserts the value `key` into the HashSet.
+- `bool contains(int key)` Returns whether the value `key` exists in the HashSet or not.
+- `void remove(int key)` Removes the value `key` from the HashSet. If `key` does not exist, do nothing.
 
-Each script opens with `MyHashSet`, every key obeys `0 <= key <= 10^6`, and at most `10^4` invocations occur.
+The class keeps its LeetCode name `MyHashSet` (the harness reserves `Solution` for the driver); the constructor and methods match the original. Construction, `add` and `remove` report `"null"`; each `contains` reports `"true"` or `"false"`.
 
 **Constraints:**
 - `0 <= key <= 10^6`
-- At most `10^4` calls to `add`, `remove`, and `contains`.
+- At most `10^4` calls will be made to `add`, `remove` and `contains` in total.
 - Every trace begins with `MyHashSet`.

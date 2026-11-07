@@ -1,12 +1,15 @@
-Create a key-value store from scratch without relying on any ready-made hash table facility.
+Design a HashMap without using any built-in hash table libraries.
 
-Work is driven by a recorded script: `operations[i]` names one of `MyHashMap`, `put`, `get`, or `remove`, while the parallel entry `args[i]` supplies its parameters — `[]` for building the store, `[key, value]` for `put`, and `[key]` for `get` plus `remove`.
+Implement the `MyHashMap` class:
 
-Collect the outcome of every `get` (`-1` whenever the key is missing) preserving the order in which those lookups appear. Construction, `put`, and `remove` contribute no entries to the collected output.
+- `MyHashMap()` Initializes the `MyHashMap` object.
+- `void put(int key, int value)` Inserts or updates the mapping from `key` to `value`.
+- `int get(int key)` Returns the value mapped to `key`, or `-1` if there is no mapping.
+- `void remove(int key)` Removes `key` and its mapped value. If there is no mapping, do nothing.
 
-Each script opens with `MyHashMap`, every key and value obeys `0 <= key, value <= 10^6`, and at most `10^4` invocations occur.
+The class keeps its LeetCode name `MyHashMap` (the harness reserves `Solution` for the driver); the constructor and methods match the original. Construction, `put` and `remove` report `"null"`; each `get` reports the plain integer result.
 
 **Constraints:**
 - `0 <= key, value <= 10^6`
-- At most `10^4` calls to `put`, `get`, and `remove`.
+- At most `10^4` calls will be made to `put`, `get` and `remove` in total.
 - Every trace begins with `MyHashMap`.

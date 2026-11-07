@@ -1,16 +1,17 @@
-Replay a constant-time set with random sampling through one batch function.
+Implement the `RandomizedSet` class:
 
-This is a deterministic, function-style adaptation of the classic randomized-set design: implement `runRandomizedSet(operations, values)`. Both arrays share one length. Entry `0` is always the constructor `"RandomizedSet"` with dummy value `0`. Each later entry is:
+- `RandomizedSet()` Initializes the `RandomizedSet` object.
+- `bool insert(int val)` Inserts an item `val` into the set if not present. Returns `true` if the item was not present, `false` otherwise.
+- `bool remove(int val)` Removes an item `val` from the set if present. Returns `true` if the item was present, `false` otherwise.
+- `int getRandom()` Returns a random element from the current set of elements (it is guaranteed that at least one element exists when this method is called). Each element must have the same probability of being returned.
 
-- `"insert"` with `values[i] = val`: store `val` when absent. Record `1` when the value was newly added, else `0`.
-- `"remove"` with `values[i] = val`: delete `val` when present. Record `1` when something was removed, else `0`.
-- `"getRandom"` with dummy `values[i] = 0`: record one element currently in the set.
+You must implement the functions of the class such that each function works in average O(1) time complexity.
 
-Return one recorded entry per non-constructor step, in order. The classic version also demands uniform sampling and average O(1) time; this portable judge checks only validity — every `getRandom` entry must belong to the set at that moment — not the distribution. Keep average O(1) behavior with a hash map plus a compact list.
+The class keeps its LeetCode name `RandomizedSet` here (instead of `Solution`) because the judge harness reserves `Solution` for its driver; the constructor and methods match the original.
+
+Grading: `insert`/`remove` booleans are compared exactly against a reference model, and each `getRandom` output must be a member of the live set at that point. Only validity is checked — uniformity over the set is not statistically tested.
 
 **Constraints:**
-- `1 <= operations.length == values.length <= 2 * 10^5`
-- `operations[0] == "RandomizedSet"`
-- Later operations are `insert`, `remove`, or `getRandom`.
 - `-2^31 <= val <= 2^31 - 1`
-- `getRandom` is called only when the set holds at least one element.
+- At most `2 * 10^5` calls will be made to `insert`, `remove`, and `getRandom`.
+- `getRandom` will only be called when the set holds at least one element.

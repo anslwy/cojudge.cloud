@@ -1,17 +1,14 @@
-This is an offline adaptation of a design task. Instead of writing a class, you write one function that replays a whole session:
+Design a data structure that supports adding numbers and finding whether any pair of previously added numbers sums to a target value.
 
-```
-runTwoSum(operations, values)
-```
+Implement the `TwoSum` class:
 
-Both arrays have the same length. Each entry is one step:
+- `TwoSum()` Initializes the `TwoSum` object.
+- `void add(int number)` Adds `number` to the data structure.
+- `boolean find(int value)` Returns `true` if there exist two stored entries (two different additions) whose sum equals `value`, and `false` otherwise. A single stored copy cannot pair with itself: `find` needs two copies of `x` to report `true` for `value = 2 * x`.
 
-- `"add"` with `values[i] = number` stores the number for later queries and produces no output.
-- `"find"` with `values[i] = value` asks whether any pair of stored numbers (using two different stored entries) sums to `value`. Its answer (`1` for yes, `0` for no) is appended to the result.
-
-Return the answers for the `"find"` steps in order. Only `"find"` steps contribute entries.
+The class keeps its LeetCode name `TwoSum` (the harness reserves `Solution` for the driver); the constructor and methods match the original.
 
 **Constraints:**
-- `0 <= number of steps <= 10^4`
 - `-10^5 <= number, value <= 10^5`
-- `operations` holds only `"add"` or `"find"`.
+- At most `10^4` calls will be made to `add` and `find`.
+- Every trace begins with `TwoSum`; `add` and `find` each take one argument.
