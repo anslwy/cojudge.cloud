@@ -12,6 +12,7 @@
     import userStore from "$lib/stores/userStore";
     import { isDesktopRuntime } from "$lib/firebaseSettings";
     import { isDebugSupported, type ProgrammingLanguage } from "$lib/utils/util";
+    import { stripTruncationNote, truncateForDisplay } from "$lib/stdioCompare";
     export let problem: any;
     export let code: string;
     export let language: ProgrammingLanguage = "java";
@@ -436,7 +437,9 @@
                 k !== "correctAnswer" &&
                 k !== "isCorrect"
             )
-                newCase[k] = v;
+                // Never copy a display-truncation note into a real input
+                // (older servers truncated stdio stdin for display).
+                newCase[k] = typeof v === "string" ? stripTruncationNote(v) : v;
         });
         const pushed = { ...newCase, output: null, logs: "", error: null };
         testCaseResults = [...testCaseResults, pushed];
@@ -458,12 +461,15 @@
         const target = e.target as HTMLTextAreaElement;
         let raw = target.value;
         let parsed: any = raw;
-        // Try to parse JSON-friendly values (numbers, arrays, objects)
-        try {
-            parsed = JSON.parse(raw);
-        } catch (err) {
-            // keep as string if JSON.parse fails
-            parsed = raw;
+        // Try to parse JSON-friendly values (numbers, arrays, objects).
+        // stdio problems keep raw stdin text verbatim.
+        if (!isStdio) {
+            try {
+                parsed = JSON.parse(raw);
+            } catch (err) {
+                // keep as string if JSON.parse fails
+                parsed = raw;
+            }
         }
 
         testCaseResults = testCaseResults.map((tc: any, idx: number) => {
@@ -481,6 +487,13 @@
         } catch {
             return String(value);
         }
+    }
+
+    // Read-only views (Output tab / submission inputs) cap long values for
+    // display. The underlying test-case data stays intact, so editing,
+    // persisting, re-running, and "Use Test Case" never see the note.
+    function stringifyForDisplay(value: any): string {
+        return truncateForDisplay(stringifyForTextarea(value));
     }
 
     // Resolve numNodes for a parameter based on its numNodesRef in problem.params
@@ -507,6 +520,8 @@
             return null;
         }
     }
+
+    $: isStdio = problem?.mode === "stdio";
 
     // A reactive statement to get the currently selected test case
     $: activeTestCase = testCaseResults[activeTestCaseIndex];
@@ -795,7 +810,6 @@
                         break;
                     }
                     if (!body.accepted) {
-                        runningMessage = `Failed on Test ${tcNo + 1}`;
                         status = "failed";
                         const results: any[] = body.results || [];
                         let localFailIndex = 0;
@@ -807,6 +821,7 @@
                         }
                         const failing = results[localFailIndex] || {};
                         const globalIndex = tcNo + localFailIndex;
+                        runningMessage = `Failed on Test ${globalIndex + 1}`;
                         submissionFailure = {
                             type: "failed",
                             index: globalIndex,
@@ -1416,7 +1431,7 @@
                                 <label for={key}>{key} =</label>
                                 <textarea
                                     id={key}
-                                    rows="1"
+                                    rows={isStdio ? 6 : 1}
                                     {...{ autocorrect: "off" }}
                                     autocapitalize="off"
                                     autocomplete="off"
@@ -1475,7 +1490,7 @@
                                 {#if problem.params.find((x: any) => x.name === key)}
                                     <label for={key}>{key} =</label>
                                     <pre
-                                        class="result-output">{stringifyForTextarea(
+                                        class="result-output">{stringifyForDisplay(
                                             value,
                                         )}</pre>
                                     {#if problem.params.find((x: any) => x.name === key)?.visualizeType}
@@ -1563,11 +1578,15 @@
                                     <div class="kv-row">
                                         <div>{p.name}:</div>
                                         <pre
-                                            class="result-output">{JSON.stringify(
-                                                submissionFailure.testCase[
-                                                    p.name
-                                                ],
-                                            )}</pre>
+                                            class="result-output">{isStdio
+                                                ? stringifyForDisplay(submissionFailure.testCase[p.name])
+                                                : truncateForDisplay(
+                                                      JSON.stringify(
+                                                          submissionFailure.testCase[
+                                                              p.name
+                                                          ],
+                                                      ) ?? "",
+                                                  )}</pre>
                                     </div>
                                 {/if}
                             {/each}
@@ -2126,7 +2145,7 @@
                         {/if}
                     </span>
                 {/if}
-                {#if isDebugSupported(language)}
+                {#if isDebugSupported(language) && !isStdio}
                     <Tooltip text={debugBreakpoints.length === 0 ? "No breakpoint selected" : "Run in Debug mode"}>
                         <button
                             class="btn btn-debug"

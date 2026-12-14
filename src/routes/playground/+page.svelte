@@ -18,9 +18,11 @@
     import { CLOUD_FLUSH_EVENT, isCloudRestoreInProgress, flushProgressStorageWrites, writeProgressStorageItem } from '$lib/progressBackup';
     import codeStore from '$lib/stores/codeStore.js';
     import fileStore, { isDotFileName, type FileEntry, fileSyncVersion } from '$lib/stores/fileStore.js';
+    import { convertFileLanguage, nameForLanguage } from '$lib/playgroundFileModel';
+    import { initPlaygroundServerFiles, flushPlaygroundServerFiles } from '$lib/stores/playgroundServerFiles';
     import userSettingsStorage, { type ThemeChoice, type ActivePanel, type EditorIndentation } from '$lib/stores/userSettingsStorage';
     import { type ProgrammingLanguage } from '$lib/utils/util.js';
-    import { renderMarkdown, renderMarkdownPlain, htmlToMarkdown, removeFencedCodeBlock, wrapImageThumbnails, wrapCodeBlocksWithCopy, highlightCodeBlocks, getCodeBlockLanguage, setCodeBlockLanguage, normalizeCodeLanguage, ensureTrailingEmptyLine, ensureFileMentionCarets, prepareTaskListCheckboxes, isTaskListItem, isEmptyTaskListItem, createTaskCheckbox, ensureTaskCheckbox, ensureTaskItemCaretAnchor, removeTaskCheckbox, inlineCodeSpanHtml, INLINE_CODE_STYLE_MARKER, THUMB_WRAPPER_CLASS, THUMB_DELETE_CLASS, CODE_COPY_WRAPPER_CLASS, CODE_LANGUAGE_INPUT_CLASS, CODE_LANGUAGE_DATALIST_ID, CODE_LANGUAGE_OPTIONS, resolvePastedImages, isUrlLike, normalizeUrl, linkHtml, parsePlaygroundFileId, playgroundFileHref, extractPlaygroundFileId, fileMentionHtml, FILE_MENTION_CLASS } from '$lib/utils/markdown';
+    import { renderMarkdown, renderMarkdownPlain, htmlToMarkdown, removeFencedCodeBlock, wrapImageThumbnails, wrapCodeBlocksWithCopy, highlightCodeBlocks, getCodeBlockLanguage, setCodeBlockLanguage, normalizeCodeLanguage, ensureTrailingEmptyLine, ensureFileMentionCarets, prepareTaskListCheckboxes, isTaskListItem, isEmptyTaskListItem, createTaskCheckbox, ensureTaskCheckbox, ensureTaskItemCaretAnchor, removeTaskCheckbox, inlineCodeSpanHtml, INLINE_CODE_STYLE_MARKER, THUMB_WRAPPER_CLASS, THUMB_DELETE_CLASS, CODE_COPY_WRAPPER_CLASS, CODE_LANGUAGE_INPUT_CLASS, CODE_LANGUAGE_DATALIST_ID, CODE_LANGUAGE_OPTIONS, resolvePastedImages, isUrlLike, normalizeUrl, linkHtml, parsePlaygroundFileId, playgroundFileHref, extractPlaygroundFileId, fileMentionHtml, FILE_MENTION_CLASS, countTextStats, extractWysiwygText, extractWysiwygSelectionText, type TextCountStats } from '$lib/utils/markdown';
     import { storePastedImage, deletePastedImage, inlinePastedImageLinks, parsePastedImageLink } from '$lib/utils/imageStore';
     import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore/lite';
     import QRCode from 'qrcode';
@@ -239,6 +241,31 @@ echo "hello\\n";`,
             if (!changed) return s;
             return { ...s, [fkey]: JSON.stringify(files) };
         });
+    }
+
+    // One file = one language: switching language converts the file (keeps
+    // the content, renames the extension) instead of showing a hidden
+    // per-language variant. Returns the file's new name, or null when the
+    // file has no stored row yet (pristine in-memory tab).
+    function convertStoredFileLanguage(fileId: string, lang: ProgrammingLanguage, fileName?: string): string | null {
+        const fkey = fileKey();
+        const hasRow = getFiles().some((f) => f.fileId === fileId && !isFolderEntry(f) && !isSpecialTabType(f.type));
+        if (!hasRow) return null;
+        const buffer = editorFileId === fileId ? code : undefined;
+        let newName: string | null = null;
+        fileStore.update((s) => {
+            const files = JSON.parse(s[fkey] || '[]') as FileEntry[];
+            const next = convertFileLanguage(files, fileId, lang, { content: buffer, fileName });
+            newName = next.find((f) => f.fileId === fileId && !isSpecialTabType(f.type))?.fileName ?? null;
+            return { ...s, [fkey]: JSON.stringify(next) };
+        });
+        if (newName) {
+            const name = newName;
+            tabs = tabs.map((t) =>
+                t.fileId === fileId || (t.type === 'preview' && t.sourceFileId === fileId) ? { ...t, fileName: name } : t
+            );
+        }
+        return newName;
     }
 
     function getInitialTabs(): TabMeta[] {
@@ -805,6 +832,10 @@ echo "hello\\n";`,
             const langFileId =
                 targetTab?.type === 'preview' && targetTab.sourceFileId ? targetTab.sourceFileId : targetId;
             const inferred = inferLanguageFromExtension(finalName);
+            const storedRow = getFiles().find((f) => f.fileId === langFileId && !isFolderEntry(f) && !isSpecialTabType(f.type));
+            if (inferred && storedRow && storedRow.language !== inferred) {
+                convertStoredFileLanguage(langFileId, inferred, finalName);
+            }
             if (inferred) {
                 setLastLanguage(langFileId, inferred);
                 const active = tabs[activeTabId];
@@ -982,6 +1013,39 @@ echo "hello\\n";`,
         };
     }
 
+    // "Open in Finder / Explorer" (desktop only, needs per-file server storage).
+    let playgroundFilesOnDisk = false;
+    onMount(() => {
+        if (!isDesktopMode) return;
+        void initPlaygroundServerFiles().then((r) => {
+            playgroundFilesOnDisk = !!r && r.source !== 'disabled';
+        });
+    });
+    $: fileManagerName = isMac ? 'Finder' : (browser && navigator.userAgent.includes('Windows')) ? 'Explorer' : 'File Manager';
+
+    async function revealPlaygroundEntry(fileId: string) {
+        try {
+            // Make sure pending edits (and new files) are written to disk first.
+            await flushPlaygroundServerFiles();
+            const res = await fetch('/api/playground/files/reveal', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ fileId })
+            });
+            if (!res.ok) {
+                const body = await res.json().catch(() => ({}));
+                await showAlert(
+                    res.status === 404
+                        ? 'This file has not been saved to disk yet. Type something in it first.'
+                        : body.error || 'Could not open the file manager.',
+                    { title: `Open in ${fileManagerName}`, tone: 'danger' }
+                );
+            }
+        } catch (error) {
+            console.error('Failed to reveal playground entry:', error);
+        }
+    }
+
     async function revealExportedFile(filePath: string | undefined) {
         if (!filePath) return;
         try {
@@ -1029,18 +1093,6 @@ echo "hello\\n";`,
         const base = (fileName || 'file').trim() || 'file';
         if (base.toLowerCase().endsWith(ext)) return base;
         return `${base}${ext}`;
-    }
-
-    // If fileName already has an extension, swap it for the target language's
-    // extension. Returns null when there is no extension to replace (so we
-    // never add one) or when the extension already matches.
-    function fileNameWithLanguageExtension(fileName: string, lang: ProgrammingLanguage): string | null {
-        const dot = fileName.lastIndexOf('.');
-        if (dot <= 0 || dot === fileName.length - 1) return null;
-        const newExt = LANGUAGE_FILE_EXTENSIONS[lang];
-        const currentExt = fileName.slice(dot).toLowerCase();
-        if (currentExt === newExt.toLowerCase()) return null;
-        return `${fileName.slice(0, dot)}${newExt}`;
     }
 
     // Returns the language implied by a known file extension, or null when the
@@ -2953,6 +3005,24 @@ echo "hello\\n";`,
     // Markdown-to-HTML rendering is lossy, so only serialize after a real edit.
     let wysiwygDirty = false;
     let lastActiveTabFileId: string | null = null;
+    let wysiwygTextStats: TextCountStats = { chars: 0, words: 0 };
+    let wysiwygSelectionStats: TextCountStats | null = null;
+
+    $: if (!previewEditMode) wysiwygSelectionStats = null;
+
+    function updateWysiwygTextCount() {
+        wysiwygTextStats = wysiwygEl ? countTextStats(extractWysiwygText(wysiwygEl)) : { chars: 0, words: 0 };
+        updateWysiwygSelectionCount();
+    }
+
+    function updateWysiwygSelectionCount() {
+        if (!browser || !previewEditMode || !wysiwygEl) {
+            wysiwygSelectionStats = null;
+            return;
+        }
+        const selectedText = extractWysiwygSelectionText(wysiwygEl, window.getSelection());
+        wysiwygSelectionStats = selectedText !== null ? countTextStats(selectedText) : null;
+    }
     // Native contenteditable history omits scripted DOM changes and can lose a
     // paste when highlighting replaces code nodes, so keep bounded edit history.
     type WysiwygSelectionPoint = { path: number[]; offset: number };
@@ -3044,6 +3114,7 @@ echo "hello\\n";`,
         resolvePastedImages(wysiwygEl);
         wysiwygDirty = false;
         resetWysiwygHistory();
+        updateWysiwygTextCount();
         if (wysiwygFindOpen) {
             // Re-apply find highlights after a full re-render (e.g. file switch)
             tick().then(() => updateWysiwygFindHighlights());
@@ -3789,6 +3860,7 @@ echo "hello\\n";`,
             commitWysiwygEdits(state.sourceContent ?? undefined);
             restoreWysiwygSelection(state);
             restoreWysiwygFocus(state);
+            updateWysiwygTextCount();
             void resolvePastedImages(wysiwygEl);
             return true;
         } finally {
@@ -3870,6 +3942,7 @@ echo "hello\\n";`,
             // include the marks themselves in history.
             tick().then(() => updateWysiwygFindHighlights(true));
         }
+        updateWysiwygTextCount();
         if (wysiwygDebounce) clearTimeout(wysiwygDebounce);
         const sourceFileId = wysiwygSourceFileId;
         wysiwygDebounce = setTimeout(() => {
@@ -6730,6 +6803,7 @@ echo "hello\\n";`,
 </svelte:head>
 
 <svelte:window on:keydown={handleGlobalKeydown} />
+<svelte:document on:selectionchange={updateWysiwygSelectionCount} />
 
 <div class="workspace" class:auto-hide-activity-bar={autoHideActivityBar}>
     <!-- Activity Bar -->
@@ -7153,6 +7227,19 @@ echo "hello\\n";`,
                         Download
                     </button>
                 {/if}
+                {#if isDesktopMode && playgroundFilesOnDisk}
+                    <button
+                        class="file-actions-menu-item"
+                        role="menuitem"
+                        on:click={() => runFileAction((m) => void revealPlaygroundEntry(m.fileId))}
+                    >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                            <path d="M13 11h4v4M17 11l-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                        Open in {fileManagerName}
+                    </button>
+                {/if}
                 <button
                     class="file-actions-menu-item"
                     role="menuitem"
@@ -7432,38 +7519,12 @@ echo "hello\\n";`,
                             userSettingsStorage.update((s) => ({ ...s, playgroundPreferredLanguage: language }));
                             const currentTab = tabs[activeTabId];
                             if (currentTab && !isSpecialTabType(currentTab.type)) {
-                                setLastLanguage(currentTab.fileId, language);
-                                // If the file already has an extension, keep it
-                                // in sync with the new language. Files without
-                                // an extension are left untouched.
-                                const syncedName = fileNameWithLanguageExtension(currentTab.fileName || '', language);
-                                if (syncedName) {
-                                    const now = Date.now();
-                                    const targetId = currentTab.fileId;
-                                    const linkedIds = new Set<string>([targetId]);
-                                    for (const t of tabs) {
-                                        if (t.type === 'preview' && t.sourceFileId === targetId) linkedIds.add(t.fileId);
-                                    }
-                                    tabs = tabs.map((t) =>
-                                        linkedIds.has(t.fileId) ||
-                                        (t.type === 'preview' && t.sourceFileId && linkedIds.has(t.sourceFileId))
-                                            ? { ...t, fileName: syncedName, lastUpdated: now }
-                                            : t
-                                    );
-                                    const fkey = fileKey();
-                                    fileStore.update((s) => {
-                                        const files = JSON.parse(s[fkey] || '[]') as FileEntry[];
-                                        for (const f of files) {
-                                            if (
-                                                linkedIds.has(f.fileId) ||
-                                                (f.type === 'preview' && f.sourceFileId && linkedIds.has(f.sourceFileId))
-                                            ) {
-                                                f.fileName = syncedName;
-                                                f.lastUpdated = now;
-                                            }
-                                        }
-                                        return { ...s, [fkey]: JSON.stringify(files) };
-                                    });
+                                // Convert the file: keep its content, rename the extension.
+                                const converted = convertStoredFileLanguage(currentTab.fileId, language);
+                                if (!converted) {
+                                    // Pristine in-memory tab: only the name follows the language.
+                                    const name = nameForLanguage(currentTab.fileName || 'New File', language);
+                                    tabs = tabs.map((t) => (t.fileId === currentTab.fileId ? { ...t, fileName: name } : t));
                                 }
                             }
                         }}
@@ -7643,6 +7704,21 @@ echo "hello\\n";`,
                                     }}
                                 />
                             {/if}
+                            <span
+                                class="wysiwyg-text-count"
+                                class:is-selection={wysiwygSelectionStats !== null}
+                                aria-live="polite"
+                                title={wysiwygSelectionStats
+                                    ? `Selected text (total: ${wysiwygTextStats.words.toLocaleString()} ${wysiwygTextStats.words === 1 ? 'word' : 'words'}, ${wysiwygTextStats.chars.toLocaleString()} ${wysiwygTextStats.chars === 1 ? 'char' : 'chars'})`
+                                    : 'Word and character count'}
+                                on:mousedown|preventDefault
+                            >
+                                {#if wysiwygSelectionStats}
+                                    Selected: {wysiwygSelectionStats.words.toLocaleString()} {wysiwygSelectionStats.words === 1 ? 'word' : 'words'} · {wysiwygSelectionStats.chars.toLocaleString()} {wysiwygSelectionStats.chars === 1 ? 'char' : 'chars'}
+                                {:else}
+                                    {wysiwygTextStats.words.toLocaleString()} {wysiwygTextStats.words === 1 ? 'word' : 'words'} · {wysiwygTextStats.chars.toLocaleString()} {wysiwygTextStats.chars === 1 ? 'char' : 'chars'}
+                                {/if}
+                            </span>
                         </div>
                         {#if wysiwygFindOpen}
                             <div class="wysiwyg-find-bar" role="search" aria-label="Find in document">
@@ -8823,6 +8899,20 @@ echo "hello\\n";`,
     .wysiwyg-link-input:focus {
         outline: 1px solid var(--color-highlight);
         border-color: var(--color-highlight);
+    }
+
+    .wysiwyg-text-count {
+        margin-left: auto;
+        padding: 0 var(--spacing-2);
+        font-size: 0.75rem;
+        color: var(--color-text-secondary);
+        white-space: nowrap;
+        user-select: none;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .wysiwyg-text-count.is-selection {
+        color: var(--color-text);
     }
 
     .wysiwyg-editing {

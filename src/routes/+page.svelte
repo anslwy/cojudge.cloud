@@ -27,7 +27,7 @@
     import userSettingsStorage from '$lib/stores/userSettingsStorage';
     import userStore from "$lib/stores/userStore";
     import bookmarkStore, { toggleBookmarkId } from '$lib/stores/bookmarkStore';
-    import { getDifficultyClass } from "$lib/utils/util.js";
+    import { externalSiteName, getDifficultyClass } from "$lib/utils/util.js";
     import GameModePopup from "$lib/components/GameModePopup.svelte";
     import GameHistoryPopup from "$lib/components/GameHistoryPopup.svelte";
     import gameResultsStore, { type GameResult } from '$lib/stores/gameResultsStore';
@@ -458,7 +458,9 @@
             const after = full[offset + (m as string).length] ?? "";
             return /\d/.test(before) && /\d/.test(after) ? m : " ";
         });
-        return label.replace(/\b\w/g, (c) => c.toUpperCase());
+        const titled = label.replace(/\b\w/g, (c) => c.toUpperCase());
+        // Keep Roman numerals fully uppercase ("additional-ii" -> "Additional II", not "Ii").
+        return titled.replace(/\b(?:i{1,3}|iv|v|vi{0,3}|ix|x{1,3})\b/gi, (w) => w.toUpperCase());
     };
 
     // Display title: always the problem's own title ("355. Group Shifted
@@ -2566,7 +2568,7 @@
                                                         target="_blank"
                                                         rel="noopener noreferrer"
                                                         class="external-link"
-                                                        aria-label={`Open ${problem.title} in LeetCode`}>↗</a
+                                                        aria-label={`Open ${problem.title} on ${externalSiteName(problem.link)}`}>↗</a
                                                     >
                                                 </Tooltip>
                                             {/if}
