@@ -7,6 +7,8 @@
     import Tooltip from "./Tooltip.svelte";
     import SaveStatus from "./SaveStatus.svelte";
     import DockerSettingsModal from "./DockerSettingsModal.svelte";
+    import HoverCopy from "./HoverCopy.svelte";
+    import LocalRuntimeLink from "./LocalRuntimeLink.svelte";
     import { isDesktopRuntime } from "$lib/firebaseSettings";
     import { writeProgressStorageItem } from "$lib/progressBackup";
 
@@ -260,6 +262,9 @@
     // Docker image status for the selected language
     let imageStatus: "unknown" | "present" | "absent" = "unknown";
     let isDockerRunning = true;
+    /** Running on a local runtime plugin: the debugger still needs Docker. */
+    let localEngine = false;
+    let installedRuntime: { id: string; enabled: boolean } | null = null;
     let isCheckingDocker = false;
     let showDockerSettings = false;
     let isDesktopMode = browser && isDesktopRuntime();
@@ -336,6 +341,12 @@
         $execPaneHeightStore = next;
     }
 
+    onMount(() => {
+        const onEngineChanged = () => refreshImageStatus();
+        window.addEventListener('cojudge:engine-changed', onEngineChanged);
+        return () => window.removeEventListener('cojudge:engine-changed', onEngineChanged);
+    });
+
     async function refreshImageStatus() {
         if (isCheckingDocker) return;
         isCheckingDocker = true;
@@ -347,6 +358,8 @@
             if (!res.ok) throw new Error("status request failed");
             const body = await res.json();
             isDockerRunning = body.docker !== false;
+            localEngine = body.local === true;
+            installedRuntime = body.runtime ?? null;
             imageStatus = body.present ? "present" : "absent";
             imageName = body.image || "";
 
@@ -571,7 +584,7 @@
             const res = await fetch("/api/playground/run", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ language, code, debugLines: debugBreakpoints }),
+                body: JSON.stringify({ language, code, stdin, debugLines: debugBreakpoints }),
             });
             const body = await res.json();
             if (!res.ok || !body.jobId) {
@@ -776,15 +789,17 @@
     >
         {#if activeTab === "input"}
             <div class="input-view">
-                <textarea
-                    class="stdin-input"
-                    rows="7"
-                    placeholder="Type program input here"
-                    aria-label="Program standard input"
-                    value={stdin}
-                    on:input={handleStdinInput}
-                    spellcheck="false"
-                ></textarea>
+                <HoverCopy text={stdin} label="Copy input">
+                    <textarea
+                        class="stdin-input"
+                        rows="7"
+                        placeholder="Type program input here"
+                        aria-label="Program standard input"
+                        value={stdin}
+                        on:input={handleStdinInput}
+                        spellcheck="false"
+                    ></textarea>
+                </HoverCopy>
             </div>
         {:else if debugState && activeTab === "console"}
             <div class="debug-view repl-view">
@@ -970,7 +985,9 @@
                 {#if debugState.error}
                     <div class="result-item">
                         <span class="result-status error">Error</span>
-                        <pre class="result-output error">{debugState.error}</pre>
+                        <HoverCopy text={debugState.error}>
+                            <pre class="result-output error">{debugState.error}</pre>
+                        </HoverCopy>
                     </div>
                 {/if}
             </div>
@@ -979,18 +996,24 @@
                 {#if error}
                     <div class="result-item">
                         <span class="result-status error">Error</span>
-                        <pre class="result-output error">{error}</pre>
+                        <HoverCopy text={error}>
+                            <pre class="result-output error">{error}</pre>
+                        </HoverCopy>
                     </div>
                 {/if}
                 {#if output}
                     <div class="result-item">
-                        <pre class="result-output">{output}</pre>
+                        <HoverCopy text={output}>
+                            <pre class="result-output">{output}</pre>
+                        </HoverCopy>
                     </div>
                 {/if}
                 {#if logs}
                     <div class="result-item">
                         <span class="result-title">Console</span>
-                        <pre class="result-output">{logs}</pre>
+                        <HoverCopy text={logs}>
+                            <pre class="result-output">{logs}</pre>
+                        </HoverCopy>
                     </div>
                 {/if}
                 {#if !error && !output && !logs && !isLoading}
@@ -1097,6 +1120,7 @@
                             style="margin-left: 0.5rem;">Configure</button
                         >
                     {/if}
+                    <LocalRuntimeLink {language} runtime={installedRuntime} />
                 </div>
             {:else}
                 <Tooltip
@@ -1215,11 +1239,11 @@
                 </span>
                 <div style="display:flex;align-items:center;gap:8px;margin-right:20px;">
                     {#if isDebugSupported(language)}
-                        <Tooltip text={debugBreakpoints.length === 0 ? "No breakpoint selected" : "Run in Debug mode"}>
+                        <Tooltip text={localEngine ? "Debugging needs Docker for now" : debugBreakpoints.length === 0 ? "No breakpoint selected" : "Run in Debug mode"}>
                             <button
                                 class="btn btn-debug"
                                 on:click={handleDebugRun}
-                                disabled={isLoading || !!debugJobId || debugBreakpoints.length === 0}
+                                disabled={localEngine || isLoading || !!debugJobId || debugBreakpoints.length === 0}
                                 aria-label="Debug"
                             >
                                 Debug

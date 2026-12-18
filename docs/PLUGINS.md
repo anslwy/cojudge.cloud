@@ -1,8 +1,11 @@
-# Problem-pack plugins
+# Plugins
 
-A plugin (pack) adds problems and courses to Cojudge from its own GitHub
-repo. LeetCode 1000 ([`cojudge/leetcode-1000`](https://github.com/cojudge/leetcode-1000))
-is the reference pack; [`cojudge/basic-50`](https://github.com/cojudge/basic-50) is a smaller one.
+A plugin adds something to Cojudge from its own GitHub repo: problems and
+courses (the default), a local language runtime, or a theme. LeetCode 1000
+([`cojudge/leetcode-1000`](https://github.com/cojudge/leetcode-1000))
+is the reference problem pack; [`cojudge/basic-50`](https://github.com/cojudge/basic-50)
+is a smaller one, and [`cojudge/theme-neon`](https://github.com/cojudge/theme-neon)
+is the reference theme.
 
 ## Using plugins
 
@@ -24,6 +27,12 @@ with no restart.
 
 - GitHub installs download the **latest release** tarball. If the repo has no
   releases, they download the default branch.
+- Web installs run in the **background**: the Plugins page shows live
+  progress (downloaded MB/%, unpacking, then problems/courses copied) with a
+  **Cancel install** button, and the install keeps going if you navigate
+  away — come back and the progress is still there. Cancelling (or Ctrl+C
+  for the CLI) stops the download/unpack/copy and leaves any previously
+  installed version of the pack untouched; only installs one pack at a time.
 - **Private repos work.** The installer authenticates with `GH_TOKEN` /
   `GITHUB_TOKEN` if set, else `gh auth token` (so `gh auth login` once is
   enough). This works for the CLI and the web UI: the server process does the
@@ -36,18 +45,46 @@ with no restart.
 - The catalog URL can be overridden with `COJUDGE_PLUGIN_INDEX` (a URL or a
   local file).
 
+### Offline install (.cojudge)
+
+For a computer without internet: download the plugin's `.cojudge` file on
+any machine, carry it over, and install it with **Install from .cojudge file…** on
+the Explore tab or `cojudge plugin install <file>.cojudge`.
+
+- A `.cojudge` file is a zip (like `.vsix`). It has its own extension
+  because Safari and some other browsers unpack downloaded `.zip` files
+  automatically. `.zip` and `.tar.gz` still install, including GitHub's
+  "Source code (zip)".
+- Problem packs and themes: one file, any OS. The **Offline download ↗**
+  link on each Explore card opens the GitHub release for that version.
+- Runtimes: one file per platform (`runtime-php-8.4.20-win32-x64.cojudge`),
+  with the toolchain inside (`offline/<platform>/<archive>`, sha256-checked
+  against the manifest). Pick the `runtime-java` file as well, because Java
+  is the grader. In the file picker select both. On the CLI, keep them in
+  the same folder. A file for another platform is rejected with the name of
+  the right one.
+- Build them yourself with
+  `cojudge plugin pack <source> [--target <platform>|all] [-o <dir>]`
+  (runtimes default to this computer; required runtimes are packed too
+  unless `--no-requires`). A bundle records its GitHub source, so
+  **Upgrade** works once the computer is online.
+- Icons: a plugin may ship `icon.png` at its root (PNG, up to 1 MB).
+  Otherwise GitHub installs and `pack` copy the catalog thumbnail in as
+  `icon.png`, so the Installed tab shows it without internet.
+
 ## Writing a pack
 
 ```
 cojudge-plugin.json
 problems/<slug>/   statement.md, metadata.json, official-tests.json, Marker.java, solution.md
 courses/<course-id>/courseinfo.json
+theme.json         (theme plugins only: palette + editor theme)
 README.md, LICENSE            (optional, copied on install)
 ```
 
 Problem folders use exactly the format in [`ADD_PROBLEMS.md`](ADD_PROBLEMS.md).
-Only the manifest, `problems/`, `courses/`, README and LICENSE are installed.
-Symlinks are rejected.
+Only the manifest, `theme.json`, `problems/`, `courses/`, README and LICENSE
+are installed. Symlinks are rejected.
 
 `cojudge-plugin.json`:
 
@@ -63,12 +100,171 @@ Symlinks are rejected.
 ```
 
 `id` uses lowercase letters, digits and dashes, and `version` is semver.
+`kind` is optional and defaults to `"problems"`; runtime plugins use
+`"runtime"` (section below) and themes use `"theme"` (above).
 
 Develop with `cojudge plugin install ./google-prep`. Re-run it after edits,
 or edit the installed copy directly. Verify each problem with
 `cojudge run` / `cojudge submit`. To publish, push to GitHub, create a
 release, and open a PR adding your pack to
 [`cojudge/plugins`](https://github.com/cojudge/plugins).
+
+## Runtime plugins (run code without Docker)
+
+A runtime plugin ships no problems. It pins a toolchain build per platform,
+which is downloaded, sha256-verified and unpacked into
+`~/cojudge/plugins/<id>/runtime/` at install time. While it is enabled, that
+language compiles and runs as local processes instead of in Docker (problems,
+stdio problems, checkers and the Playground; not the debugger). Disable it to go back to Docker. Supported: `java`, `cpp`, `python`, `php`, `typescript`, `go`, `csharp`, `rust`.
+
+```json
+{
+  "id": "runtime-java",
+  "name": "Java runtime (Temurin 25)",
+  "version": "25.0.5",
+  "kind": "runtime",
+  "language": "java",
+  "downloads": {
+    "linux-x64": { "url": "https://.../OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz", "sha256": "<hex>", "bin": "jdk-25.0.5.1+2/bin" },
+    "win32-x64": { "url": "https://.../OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip", "sha256": "<hex>", "bin": "jdk-25.0.5.1+2/bin" },
+    "darwin-arm64": { "url": "https://...", "sha256": "<hex>", "bin": "jdk-25.0.5.1+2/Contents/Home/bin" }
+  }
+}
+```
+
+- Keys are `<process.platform>-<process.arch>`; installing on a platform
+  without an entry fails with the list of supported ones.
+- `url` must be https; `sha256` is required and checked before unpacking;
+  `bin` is the archive-relative folder holding `javac`/`java` (`.` when
+  the executable sits at the top of the archive).
+- `.tar.gz` unpacks with `tar`; `.zip` with `tar` on Windows (bsdtar) and
+  `unzip` elsewhere.
+- `requires` lists runtime plugins installed alongside (`{ id, source, for }`).
+  `runtime-cpp`, `runtime-python`, `runtime-php`, `runtime-typescript`,
+  `runtime-go`, `runtime-csharp` and `runtime-rust` require `runtime-java`: problem Markers, checkers and
+  reference solutions are Java, so Java is the *grader* for every language.
+  If it is missing, the editor offers "Install grader" (or "Use local
+  grader" when it is installed but switched to Docker); the Playground
+  never needs it.
+- C++ uses Zig (`zig c++`, Clang + libc++, one archive per platform).
+  Cojudge adds a `<bits/stdc++.h>` shim to the include path, and install
+  runs a one-time warm-up compile (Zig builds libc++, ~30s) into
+  `<plugin>/cache`.
+- Python uses a portable CPython 3.11 build (python-build-standalone),
+  the same minor version as the Docker image.
+- PHP uses a standalone PHP 8.4 CLI from static-php-cli (one `php` binary,
+  common extensions built in; Docker uses 8.3). The archives are mirrored
+  as release assets of `cojudge/runtime-php` so installs don't depend on
+  the upstream download server keeping old builds. Host `PHPRC` and
+  `PHP_INI_SCAN_DIR` are ignored.
+- TypeScript uses Bun (`bun --no-install main.ts`), which strips types
+  without checking them, like `tsx` in the Docker image. It comes from
+  Oven's npm packages (`@oven/bun-<platform>`, `.tgz`, so no `unzip` is
+  needed); x64 gets the `baseline` build (no AVX2 required). Host
+  `NODE_OPTIONS`/`NODE_PATH` are ignored, and unknown imports fail instead
+  of being fetched.
+- Go uses the official toolchain from go.dev (`bin: "go/bin"`; Docker uses
+  1.22). Each run writes a `go.mod` with `go 1.22`, so language semantics
+  match Docker. Cojudge sets `GOTOOLCHAIN=local` and `GOPROXY=off` (nothing
+  is ever downloaded), `GOENV=off`, `CGO_ENABLED=0`, and keeps `GOCACHE` in
+  `<plugin>/cache`; host `GOROOT`/`GOFLAGS`/`GOOS`/`GOARCH` are ignored.
+  Install runs a one-time warm-up build that compiles the standard library
+  packages the runners use.
+- C# uses the official .NET 10 SDK from Microsoft (`bin: "."`; Docker uses
+  the .NET 8 SDK). Each run writes its own `app.csproj` with
+  `<LangVersion>12</LangVersion>`, so the accepted C# matches Docker, and a
+  `nuget.config` with no package sources (restore stays offline; the
+  targeting packs ship with the SDK). Cojudge sets `DOTNET_ROOT`, turns off
+  telemetry, first-run setup, multilevel lookup and the MSBuild/Roslyn build
+  servers, and keeps `DOTNET_CLI_HOME`/`NUGET_PACKAGES` in `<plugin>/cache`.
+  Install runs a one-time warm-up build (~15s); later builds take ~2s.
+- Rust uses a repackaged official toolchain (`rustc` plus `rust-std` merged
+  into one sysroot, `bin: "rust/bin"`; Docker uses 1.78), built with
+  `--edition 2021 -O` like Docker. No system linker is needed: Linux builds
+  static musl binaries linked by the bundled `rust-lld`, Windows uses the
+  `windows-gnu` target with its self-contained MinGW objects and `rust-lld`,
+  and macOS links through `cojudge-cc`, a wrapper around a bundled Zig.
+  Host `RUSTFLAGS`/`RUSTC_WRAPPER`/`RUSTUP_TOOLCHAIN` are ignored.
+- Archives may be `.tar.gz`, `.tar.xz` or `.zip`; they are unpacked inside
+  the plugins folder so toolchain symlinks stay intact.
+- The debugger still needs Docker; in local mode the Debug button is
+  disabled with a note.
+- When Docker is not detected, the editor links to the language's runtime
+  in Explore ("Run without Docker", highlighted) or, if it is installed but
+  switched off, offers "Use local runtime".
+- Try it from a checkout: `cojudge plugin install ./docs/examples/runtime-java`
+  (or `./docs/examples/runtime-cpp`, `runtime-python`, `runtime-php`,
+  `runtime-typescript`, `runtime-go`, `runtime-csharp`, `runtime-rust`)
+  (Eclipse Temurin JDK 25, ~130 MB download).
+- Switch per language with the engine dropdown next to the editor's
+  language picker (Local JDK / Docker); it enables/disables the plugin.
+- Compatibility: `minCojudge` is enforced from 0.13.0 on. Older versions
+  ignore `kind`, so they install a runtime plugin as an empty pack and keep
+  using Docker; list runtime plugins in the catalog's `runtimes` array
+  (not `plugins`) so older Explore tabs never offer them.
+- Local runs are **not sandboxed**: code runs as your user with only the
+  time limit enforced. The memory metric is not reported.
+
+## Theme plugins
+
+A theme plugin ships no problems. It carries a `theme.json` that restyles the
+app and the code editor, so new themes no longer require an app release. The
+built-ins (Light, Dark, Dark (Warm)) stay where they are.
+
+```
+cojudge-plugin.json     { "id": "theme-neon", "name": "Neon", "version": "1.0.0", "kind": "theme" }
+theme.json              { "base": "dark", "label": "Neon", "variables": {...}, "editor": {...} }
+README.md, LICENSE      (optional)
+```
+
+```json
+{
+  "base": "dark",
+  "label": "Neon",
+  "variables": {
+    "--color-bg": "#06070f",
+    "--color-primary": "#00f0ff",
+    "--hl-keyword": "#ff2bd6"
+  },
+  "editor": {
+    "base": "vs-dark",
+    "rules": [{ "token": "keyword", "foreground": "#ff2bd6" }],
+    "colors": { "editor.background": "#06070f", "editorCursor.foreground": "#00f0ff" }
+  }
+}
+```
+
+- `base` is `dark` or `light`: the built-in palette the theme layers on top of.
+  Anything the theme does not set keeps the base value, including Monaco's
+  own defaults.
+- `label` is what the theme menu shows (defaults to the plugin name).
+- `variables` are CSS custom properties. Only these prefixes are accepted:
+  `--color-*`, `--hl-*`, `--scrollbar-*`, `--visual-*` (problem
+  visualisations) and `--whiteboard-*` (`--whiteboard-bg` is the canvas).
+  Values must be plain colours: `#rgb`/`#rrggbb`/`#rrggbbaa`, `rgb()`/
+  `rgba()`/`hsl()`/`hsla()` or a colour keyword (`--visual-shadow` also
+  accepts a simple px shadow, e.g. `0 8px 24px rgba(0,0,0,.35)`). Gradients,
+  `url()` and anything with `;` or `}` are rejected.
+- `editor` is a Monaco theme: `base` (`vs`, `vs-dark`, `hc-black`,
+  `hc-light`), `rules` (`token`, `foreground`, `background`, `fontStyle`) and
+  `colors` (any Monaco editor colour key). Hex values are fine with or
+  without `#` in `rules`; `colors` values need the `#`.
+- Nothing in a theme is executable: Cojudge validates the data and generates
+  the CSS itself. An invalid or disabled theme is skipped, and a machine that
+  lacks the pack falls back to the base palette while keeping the choice
+  stored.
+- The plugin id is the theme id, so it cannot reuse a built-in one (`light`,
+  `dark`, `warm`); prefix it (`theme-neon`) to stay clear.
+
+`cojudge plugin install ./docs/examples/theme-neon` installs a complete
+example (the published pack is
+[`cojudge/theme-neon`](https://github.com/cojudge/theme-neon)). After
+installing, pick it in the theme menu on the home page, in the editor
+settings dropdown, or with **Use theme** on the Plugins page. Changes apply
+immediately, with no restart.
+
+Theme packs are listed in the catalog's `themes` array (like `runtimes`), so
+Explore tabs on older versions never offer them.
 
 ## Problem ids and slug conflicts
 

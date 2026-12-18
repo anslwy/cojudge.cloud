@@ -85,6 +85,19 @@ jobs:
             rust_targets: x86_64-pc-windows-msvc
             bundles: nsis
             artifact: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Cojudge_${{ inputs.version }}_x64-setup.exe
+          # Same app, but the installer carries the full offline WebView2
+          # runtime (~320 MB) instead of the ~2 MB bootstrapper, for machines
+          # without internet. Extra download only: no updater artifacts, and
+          # the name avoids the `_x64-setup.exe` patterns used by latest.json,
+          # winget and install-desktop.ps1.
+          - id: windows-offline
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            bundles: nsis
+            extra_args: --config src-tauri/tauri.windows-offline.conf.json
+            rename_to: Cojudge_${{ inputs.version }}_x64-setup-offline.exe
+            artifact: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Cojudge_${{ inputs.version }}_x64-setup-offline.exe
           - id: linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -210,7 +223,36 @@ jobs:
       - name: Build installer
         env:
           COJUDGE_DESKTOP_TARGET: ${{ matrix.target }}
-        run: npm run desktop:build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        run: npm run desktop:build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} ${{ matrix.extra_args }}
+
+      - name: Rename installer
+        if: matrix.rename_to
+        shell: bash
+        run: |
+          dir=src-tauri/target/${{ matrix.target }}/release/bundle/nsis
+          mv "$dir/Cojudge_${{ inputs.version }}_x64-setup.exe" "$dir/${{ matrix.rename_to }}"
+
+      - name: Smoke test Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/smoke-windows-installer.ps1 -Installer "${{ matrix.artifact }}"
+
+      - name: Package and smoke test Windows portable zip
+        if: matrix.id == 'windows'
+        shell: pwsh
+        run: |
+          ./scripts/package-windows-portable.ps1 -Installer "${{ matrix.artifact }}" -Output "Cojudge_${{ inputs.version }}_x64-portable.zip"
+          ./scripts/smoke-windows-installer.ps1 -Zip "Cojudge_${{ inputs.version }}_x64-portable.zip"
+
+      - name: Upload Windows portable zip
+        if: matrix.id == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-portable
+          path: Cojudge_${{ inputs.version }}_x64-portable.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
       - name: List bundle outputs (debug updater artifacts)
         shell: bash
@@ -227,6 +269,7 @@ jobs:
           retention-days: 7
 
       - name: Upload updater artifacts
+        if: matrix.id != 'windows-offline'
         uses: actions/upload-artifact@v4
         with:
           name: desktop-updater-${{ matrix.id }}
@@ -278,11 +321,16 @@ jobs:
             `Cojudge_${version}_amd64.AppImage`,
             `Cojudge_${version}_amd64.deb`,
             `Cojudge_${version}_universal.dmg`,
-            `Cojudge_${version}_x64-setup.exe`
+            `Cojudge_${version}_x64-setup.exe`,
+            `Cojudge_${version}_x64-setup-offline.exe`,
+            `Cojudge_${version}_x64-portable.zip`
           ];
           const files = readdirSync('release', { withFileTypes: true })
             .filter((entry) => entry.isFile())
             .map((entry) => entry.name);
+          if (files.includes(`Cojudge_${version}_x64-setup-offline.exe.sig`)) {
+            throw new Error('The offline Windows installer must not be signed for the updater');
+          }
 
           for (const name of expectedInstallers) {
             if (!files.includes(name)) throw new Error(`Missing installer: ${name} (found: ${JSON.stringify(files)})`);
@@ -388,8 +436,12 @@ jobs:
             Or on Windows via `winget`:
 
             ```powershell
-            winget install -e --id Cojudge.Cojudge
+            winget install -e --id Cojudge.Cojudge --source winget
             ```
+
+            **Windows offline installer:** `Cojudge_${{ inputs.version }}_x64-setup-offline.exe` (about 320 MB) bundles the Microsoft WebView2 runtime. Use it only on machines without internet that lack WebView2. The regular `_x64-setup.exe` (about 36 MB) uses WebView2 if it's already there (Windows 11 and up-to-date Windows 10 have it) and otherwise downloads it during install.
+
+            **Windows portable (beta):** `Cojudge_${{ inputs.version }}_x64-portable.zip` runs without installing. Unzip it anywhere and start `cojudge-desktop.exe`. It needs WebView2, which comes with Windows 10 and 11. It doesn't update itself: download the new zip and replace the folder. Your problems and progress are kept in `%USERPROFILE%\cojudge`.
 
             ## Automatic updates
 

@@ -1,4 +1,18 @@
 <script lang="ts">
+    import EngineSelect from '$lib/components/EngineSelect.svelte';
+    let copiedExampleKey: string | null = null;
+    let copiedExampleTimer: ReturnType<typeof setTimeout> | undefined;
+    async function copyExample(key: string, text: string) {
+        try {
+            await navigator.clipboard.writeText(text);
+            copiedExampleKey = key;
+            clearTimeout(copiedExampleTimer);
+            copiedExampleTimer = setTimeout(() => (copiedExampleKey = null), 1500);
+        } catch (err) {
+            console.error('Failed to copy example', err);
+        }
+    }
+
     import SaveStatus from '$lib/components/SaveStatus.svelte';
     import ExecutionPanel from '$lib/components/ExecutionPanel.svelte';
     import ShareModal from '$lib/components/ShareModal.svelte';
@@ -20,12 +34,15 @@
     import fileStore, { type FileEntry, fileSyncVersion } from '$lib/stores/fileStore.js';
     import { leftPaneWidthStore } from '$lib/stores/layoutStore';
     import userSettingsStorage, { type ThemeChoice, type EditorIndentation } from '$lib/stores/userSettingsStorage';
+    import { effectiveTheme, themeChoices, themeBaseOf, themePlugins } from '$lib/themes';
     import userStore from '$lib/stores/userStore';
     import bookmarkStore, { toggleBookmarkId } from '$lib/stores/bookmarkStore';
-    import { getDifficultyClass, type ProgrammingLanguage } from '$lib/utils/util.js';
+    import { externalSiteName, getDifficultyClass, type ProgrammingLanguage } from '$lib/utils/util.js';
     import { doc, setDoc } from 'firebase/firestore/lite';
     import { browser } from '$app/environment';
     import { renderMarkdown } from '$lib/utils/markdown';
+    // Read-only problem text: code blocks keep only the copy button.
+    const statementMd = { codeBlockControls: { collapse: false, delete: false } };
     import QRCode from 'qrcode';
     import { onMount, tick } from 'svelte';
     import { get } from 'svelte/store';
@@ -50,8 +67,19 @@
         }
     }
     let isGameMode = false;
+    // Detect game mode synchronously on the client so the hints/reference
+    // block is hidden from the first render (onMount below re-reads the full
+    // game params — countdown, start time, starter-code reset).
+    if (browser && new URLSearchParams(window.location.search).get('gameMode') === '1') {
+        isGameMode = true;
+    }
     let gameStartTime = 0;
     let gameFinished = false;
+    // While a game is active (timer running, not solved/finished yet), hints
+    // and the reference solution must not show. They reappear once the game
+    // ends: time expires, or the result popup after a successful submit is
+    // closed (which sets gameFinished).
+    $: hideHintsAndSolution = isGameMode && !gameFinished;
     let gameCountdownSeconds: number | null = null;
     let gameExpired = false;
     let showGameResult = false;
@@ -200,6 +228,8 @@
     let workspaceElement: HTMLElement;
     let openedHints = new Set<number>([]);
     let viewMode: 'statement' | 'solution' = 'statement';
+    // Never keep the reference solution on screen during an unfinished game.
+    $: if (hideHintsAndSolution && viewMode === 'solution') viewMode = 'statement';
 
     let showSettings = false;
     let settingsContainer: HTMLElement | null = null;
@@ -849,8 +879,12 @@
         }
     }
 
-    // Refresh image status on mount and when language changes
-    onMount(refreshImageStatus);
+    // Refresh image status on mount, when language changes, and when the engine is switched
+    onMount(() => {
+        refreshImageStatus();
+        window.addEventListener('cojudge:engine-changed', refreshImageStatus);
+        return () => window.removeEventListener('cojudge:engine-changed', refreshImageStatus);
+    });
     let lastLanguageChecked: string | null = null;
     $: if (language && language !== lastLanguageChecked) {
         lastLanguageChecked = language;
@@ -880,6 +914,7 @@
     }
 
     async function openReferenceSolution() {
+        if (hideHintsAndSolution) return;
         if ($userStore && $userStore[fileKey()]) {
             viewMode = 'solution';
             return;
@@ -901,7 +936,7 @@
     $: {
         const currentTheme = $userSettingsStorage.theme;
         if (theme && currentTheme !== theme) {
-            userSettingsStorage.update((s) => ({ ...s, theme }));
+            userSettingsStorage.update((s) => ({ ...s, theme, themeBase: themeBaseOf(theme, $themePlugins) }));
         }
     }
 
@@ -1036,7 +1071,7 @@
             {/if}
             {#if data.problem.link}
             <Tooltip text="Source Link" pos="top">
-                <a href={data.problem.link} target="_blank" rel="noopener noreferrer" class="external-link" aria-label={`Open ${data.problem.title} in LeetCode`}>↗</a>
+                <a href={data.problem.link} target="_blank" rel="noopener noreferrer" class="external-link" aria-label={`Open ${data.problem.title} on ${externalSiteName(data.problem.link)}`}>↗</a>
             </Tooltip>
             {/if}
             <Tooltip text={$bookmarkStore?.[problemId] ? 'Remove bookmark' : 'Bookmark'} pos="top">
@@ -1053,27 +1088,45 @@
                     </svg>
                 </button>
             </Tooltip>
-            {#if viewMode === 'solution'}
+            {#if viewMode === 'solution' && !hideHintsAndSolution}
                 <!-- Solution content from problems/[slug]/solution.md -->
                 <!-- Reference solution code blocks keep copy only (no collapse/delete) -->
                 <div class="markdown-body">
-                    {@html renderMarkdown(data.problem.solution, { codeBlockControls: { collapse: false, delete: false } })}
+                    {@html renderMarkdown(data.problem.solution, statementMd)}
                 </div>
             {:else}
                 <!-- Statement content is sourced from problems/[slug]/statement.md (attached on server as problem.statement) -->
                 <!-- Render description (everything before constraints), then examples, then constraints -->
                 <div class="markdown-body">
-                    {@html renderMarkdown(description)}
+                    {@html renderMarkdown(description, statementMd)}
                 </div>
-                {#each data.problem.examples as example}
-                    <div class="example">
-                        <pre class="example-input">{example.input}</pre>
-                        <pre class="example-output">{example.output}</pre>
+                {#each data.problem.examples as example, exampleIndex}
+                    <div class="example" class:stdio-example={data.problem.mode === 'stdio'}>
+                        {#each [['input', example.input], ['output', example.output]] as [kind, text]}
+                            {@const key = `${exampleIndex}-${kind}`}
+                            <div class="example-block">
+                                <pre class="example-{kind}">{text}</pre>
+                                <button
+                                    type="button"
+                                    class="example-copy-btn"
+                                    class:copied={copiedExampleKey === key}
+                                    title={copiedExampleKey === key ? 'Copied!' : `Copy ${kind}`}
+                                    aria-label={`Copy ${kind}`}
+                                    on:click={() => copyExample(key, text)}
+                                >
+                                    {#if copiedExampleKey === key}
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                                    {:else}
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                                    {/if}
+                                </button>
+                            </div>
+                        {/each}
                         {#if example.explanation}
                             <div class="example-explanation">
                                 <strong>Explanation:</strong>
                                 <div class="markdown-body">
-                                    {@html renderMarkdown(example.explanation)}
+                                    {@html renderMarkdown(example.explanation, statementMd)}
                                 </div>
                             </div>
                         {/if}
@@ -1081,11 +1134,11 @@
                 {/each}
                 {#if constraints}
                     <div class="markdown-body constraints-section">
-                        {@html renderMarkdown(constraints)}
+                        {@html renderMarkdown(constraints, statementMd)}
                     </div>
                 {/if}
 
-                {#if data.problem.hints && data.problem.hints.length}
+                {#if !hideHintsAndSolution && data.problem.hints && data.problem.hints.length}
                     {#each data.problem.hints as hint, i}
                         <div class="hint-item">
                             <button
@@ -1101,14 +1154,14 @@
                             </button>
                             {#if openedHints.has(i)}
                                 <div class="hint-body markdown-body">
-                                    {@html renderMarkdown(hint)}
+                                    {@html renderMarkdown(hint, statementMd)}
                                 </div>
                             {/if}
                         </div>
                     {/each}
                 {/if}
 
-                {#if data.problem.solution}
+                {#if !hideHintsAndSolution && data.problem.solution}
                     <div class="hint-item">
                         <button
                             class="hint-header"
@@ -1325,9 +1378,10 @@
                                 {/each}
                             </select>
                             <label for="theme-select">Theme</label>
-                            <select id="theme-select" bind:value={theme}>
-                                <option value="dark">Dark</option>
-                                <option value="light">Light</option>
+                            <select id="theme-select" value={effectiveTheme(theme, $userSettingsStorage.themeBase, $themePlugins)} on:change={(e) => (theme = e.currentTarget.value)}>
+                                {#each themeChoices($themePlugins) as choice (choice.id)}
+                                    <option value={choice.id}>{choice.label}</option>
+                                {/each}
                             </select>
                             <label for="vim-mode-select">Key Bindings</label>
                             <select id="vim-mode-select" bind:value={vimMode}>
@@ -1343,7 +1397,11 @@
                         </div>
                     {/if}
                 </div>
-                <div style="font-size:0.85rem;color:var(--color-text-secondary);">{activeTab?.type === 'whiteboard' ? 'Whiteboard' : (imageName || language.toUpperCase())}</div>
+                {#if activeTab?.type === 'whiteboard'}
+                    <div style="font-size:0.85rem;color:var(--color-text-secondary);">Whiteboard</div>
+                {:else}
+                    <EngineSelect {language} fallback={imageName || language.toUpperCase()} />
+                {/if}
             </div>
         </div>
 
@@ -1359,7 +1417,7 @@
                     bind:value={code} 
                     {language} 
                     {fontSize} 
-                    {theme} 
+                    theme={effectiveTheme(theme, $userSettingsStorage.themeBase, $themePlugins)} 
                     {vimMode} 
                     {indentation}
                     viewState={currentViewState}
@@ -1445,8 +1503,8 @@
     .demo-problems-wrap {
         display: flex;
         flex-direction: column;
-        height: 100vh;
-        height: 100dvh;
+        height: calc(100vh - var(--titlebar-height, 0px));
+        height: calc(100dvh - var(--titlebar-height, 0px));
     }
     .demo-problems-wrap .workspace {
         height: auto;
@@ -1456,7 +1514,7 @@
     .workspace {
         display: grid;
         gap: var(--spacing-1);
-        height: 100vh;
+        height: calc(100vh - var(--titlebar-height, 0px));
         padding: var(--spacing-3);
         background-color: var(--color-bg); /* Use the main background */
     }
@@ -1917,8 +1975,33 @@
         margin: var(--spacing-2) 0;
     }
 
+    .example-block { position: relative; }
+    .example-block pre { padding-right: 2.5rem; }
+    .example-copy-btn {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 5px;
+        border: 1px solid var(--color-border, rgba(127,127,127,0.3));
+        border-radius: 6px;
+        background: var(--color-bg, transparent);
+        color: var(--color-text);
+        cursor: pointer;
+        opacity: 0;
+        transition: opacity 0.15s;
+    }
+    .example-block:hover .example-copy-btn,
+    .example-copy-btn:focus-visible,
+    .example-copy-btn.copied { opacity: 1; }
+    @media (hover: none) { .example-copy-btn { opacity: 0.7; } }
     .example-input::before { content: 'Input: '; font-weight: 700; }
     .example-output::before { content: 'Output: '; font-weight: 700; }
+    /* stdio samples are multi-line: put the label on its own line. */
+    .stdio-example .example-input::before,
+    .stdio-example .example-output::before { display: block; }
 
     .example-explanation {
         margin-top: var(--spacing-2);

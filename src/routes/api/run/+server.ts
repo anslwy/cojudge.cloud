@@ -1,6 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import fs from 'fs/promises';
+import { GRADER_MISSING_MESSAGE } from '$lib/server/grader';
 import { getMarkerResponses, prepareMarker, type PreparedMarker } from '../../../lib/markerRunner';
 import { ensureUserContentSeeded, resolveProblemFile } from '$lib/server/contentPaths';
 import { ProgramRunner } from '$lib/runners/ProgramRunner';
@@ -12,8 +13,9 @@ import { RustRunner } from '$lib/runners/RustRunner';
 import { GoRunner } from '$lib/runners/GoRunner';
 import { PhpRunner } from '$lib/runners/PhpRunner';
 import { TypeScriptRunner } from '$lib/runners/TypeScriptRunner';
-import { startProblemDebugSession, getDebugState } from '$lib/runners/DebugRunner';
+import { startDebugSession, startProblemDebugSession, getDebugState } from '$lib/runners/DebugRunner';
 import { TIMEOUT_MESSAGE, annotateCrashSignal, type JobStatus } from '$lib/utils/util';
+import { STDIO_PARAM, expectedOutputsFor, isStdioProblem, judgeStdio, loadChecker, timeLimitSeconds, toPanelResult } from '$lib/server/stdioProblem';
 
 type RunSuccess = Array<{
     output: string | null;
@@ -163,7 +165,9 @@ async function judgeRawResults(rawResults: string[], testCases: any[], problemDa
                 problemData.outputType,
                 preparedMarker
             );
-        } catch {
+        } catch (e: any) {
+            // No grader at all is not a wrong answer: surface it as the run error.
+            if (e?.message === GRADER_MISSING_MESSAGE) throw e;
             markerResponses = testCases.map(() => ({
                 actualAnswer: '',
                 correctAnswer: '',
@@ -175,8 +179,8 @@ async function judgeRawResults(rawResults: string[], testCases: any[], problemDa
             ...tc,
             output: parsed[index]?.output ?? 'No output',
             logs: parsed[index]?.logs ?? '',
-            isCorrect: parsed[index]?.error ? false : markerResponses[index].isCorrect,
-            correctAnswer: markerResponses[index].correctAnswer,
+            isCorrect: parsed[index]?.error ? false : (markerResponses[index]?.isCorrect ?? false),
+            correctAnswer: markerResponses[index]?.correctAnswer ?? '',
             error: parsed[index]?.error ? 'invalid clone - same object' : null
         }));
 
@@ -192,6 +196,11 @@ async function executeRun(problemId: string, language: string, code: string, tes
         const problemPath = await resolveProblemFile(problemId, 'metadata.json');
         const problemContent = await fs.readFile(problemPath, 'utf-8');
         problemData = JSON.parse(problemContent);
+
+        if (isStdioProblem(problemData)) {
+            await executeStdioRun(problemId, problemData, language, code, testCases, job);
+            return;
+        }
 
         let programRunner: ProgramRunner | null = null;
         if (language === 'java') {
@@ -299,12 +308,53 @@ async function executeRun(problemId: string, language: string, code: string, tes
     }
 }
 
+async function executeStdioRun(problemId: string, problemData: any, language: string, code: string, testCases: any[], job: RunJob) {
+    const inputs = (testCases || []).map((tc: any) => {
+        const v = tc?.[STDIO_PARAM];
+        return typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v);
+    });
+    job.status = 'running';
+    // The reference solution (if any) runs while the user's code compiles;
+    // judgeStdio awaits it lazily.
+    const expectedPromise = expectedOutputsFor(problemId, problemData, inputs).catch(() => inputs.map(() => null));
+    const results = await judgeStdio({
+        language,
+        code,
+        inputs,
+        expected: expectedPromise,
+        timeLimitSec: timeLimitSeconds(problemData, language),
+        compare: problemData.compare,
+        checkerCode: await loadChecker(problemId),
+    });
+    const expected = await expectedPromise;
+    job.results = results.map((r, i) => toPanelResult(inputs[i], r, expected[i], problemData.compare === 'checker'));
+    job.executionTimeMs = Math.max(0, ...results.map((r) => r.timeMs));
+    job.status = 'completed';
+}
+
 export const POST: RequestHandler = async ({ request }) => {
     const { problemId, language, code, testCases, debugLines } = await request.json();
 
     if (debugLines && Array.isArray(debugLines) && debugLines.length > 0) {
         try {
-            const jobId = await startProblemDebugSession(problemId, language, code, testCases, debugLines.map(Number));
+            // stdio problems are whole programs: debug them like the
+            // Playground (no function harness), feeding the first test
+            // case's stdin. Clients send only the selected case for this.
+            let stdioStdin: string | null = null;
+            try {
+                const problemData = JSON.parse(await fs.readFile(await resolveProblemFile(problemId, 'metadata.json'), 'utf-8'));
+                if (isStdioProblem(problemData)) {
+                    const first = Array.isArray(testCases) ? testCases[0] : null;
+                    const v = first?.[STDIO_PARAM];
+                    stdioStdin = typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v);
+                }
+            } catch {
+                // Metadata unreadable: fall through so the problem session
+                // surfaces its own error below.
+            }
+            const jobId = stdioStdin !== null
+                ? await startDebugSession(language, code, debugLines.map(Number), stdioStdin)
+                : await startProblemDebugSession(problemId, language, code, testCases, debugLines.map(Number));
             const state = await getDebugState(jobId);
             return json({ jobId, debug: true, state });
         } catch (e: any) {

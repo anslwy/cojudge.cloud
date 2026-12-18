@@ -7,9 +7,10 @@
 	import WhiteboardIcon from '$lib/components/WhiteboardIcon.svelte';
 	import WhiteboardArrowheadIcon from '$lib/components/WhiteboardArrowheadIcon.svelte';
 	import { showConfirm } from '$lib/dialogs';
-	import userSettingsStorage from '$lib/stores/userSettingsStorage';
+	import userSettingsStorage, { isDarkTheme } from '$lib/stores/userSettingsStorage';
 	import { onMount, tick } from 'svelte';
 	import { isConnector, connectorEndpoints, connectorVertices, connectorRoute, connectorMidpoint, snapConnection, resolveConnections, sanitizeConnection, type Connection } from '$lib/whiteboardConnections';
+	import { fromExcalidraw, isExcalidrawFile, toExcalidraw } from '$lib/whiteboardExcalidraw';
 
 	export let embedded = false;
 	export let active = true;
@@ -220,6 +221,7 @@
 	let showMainMenu = false;
 	let showOverflowMenu = false;
 	let showLibrary = false;
+	let hideWebOnlyActions = false;
 	let showShare = false;
 	let showHelp = false;
 	let showGrid = false;
@@ -238,12 +240,26 @@
 		fontSize: 24
 	};
 
+	/**
+	 * Canvas background follows the active palette (`--whiteboard-bg`), so a
+	 * theme pack needs no special case here; fall back to the old literals if
+	 * the variable is missing.
+	 */
+	function resolveBoardBg(theme: string): string {
+		if (typeof document !== 'undefined') {
+			const value = getComputedStyle(document.documentElement).getPropertyValue('--whiteboard-bg').trim();
+			if (value) return value;
+		}
+		return isDarkTheme(theme) ? '#1e1f22' : '#ffffff';
+	}
+
 	let selectionBounds: Bounds | null = null;
 	let selectedElement: BoardElement | undefined;
 	$: elements = resolveConnections(elements);
 	$: selectedElement = elements.find((element) => selectedIds.includes(element.id));
 	$: selectionBounds = getUnionBounds(elements.filter((element) => selectedIds.includes(element.id)));
-	$: isDark = $userSettingsStorage.theme === 'dark';
+	$: isDark = isDarkTheme($userSettingsStorage.theme, $userSettingsStorage.themeBase);
+	$: boardBg = resolveBoardBg($userSettingsStorage.theme);
 	$: if (showShare) {
 		elements;
 		shareLink = createShareLink();
@@ -311,6 +327,7 @@
 	}
 
 	onMount(() => {
+		hideWebOnlyActions = isDesktopRuntime();
 		isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
 		const previousOverflow = document.body.style.overflow;
 		const previousOverscrollBehavior = document.documentElement.style.overscrollBehavior;
@@ -2101,9 +2118,10 @@
 			view: { panX, panY, zoom },
 			preferences: { grid: showGrid }
 		};
+		const excalidraw = toExcalidraw(data, { backgroundColor: boardBg });
 		void downloadBlob(
-			new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }),
-			`whiteboard-${new Date().toISOString().slice(0, 10)}.json`
+			new Blob([JSON.stringify(excalidraw, null, 2)], { type: 'application/json' }),
+			`whiteboard-${new Date().toISOString().slice(0, 10)}.excalidraw`
 		);
 		showMainMenu = false;
 		if (!isDesktopMode) {
@@ -2118,8 +2136,17 @@
 		file
 			.text()
 			.then((text) => {
-				const parsed = JSON.parse(text) as StoredBoard;
-				if (!Array.isArray(parsed.elements)) throw new Error('Invalid whiteboard file');
+				const raw = JSON.parse(text) as unknown;
+				let parsed: StoredBoard;
+				if (isExcalidrawFile(raw)) {
+					parsed = fromExcalidraw(raw) as StoredBoard;
+				} else {
+					const candidate = raw as StoredBoard;
+					if (!candidate || typeof candidate !== 'object' || !Array.isArray(candidate.elements)) {
+						throw new Error('Invalid whiteboard file');
+					}
+					parsed = candidate;
+				}
 				const before = cloneElements();
 				elements = sanitizeElements(parsed.elements);
 				panX = finiteNumber(parsed.view?.panX, 0);
@@ -2141,7 +2168,7 @@
 		const width = Math.max(1, Math.ceil(bounds.width + padding * 2));
 		const height = Math.max(1, Math.ceil(bounds.height + padding * 2));
 		const content = elementsGroup?.outerHTML ?? '<g></g>';
-		const background = isDark ? '#443835' : '#ffffff';
+		const background = boardBg;
 		const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="--canvas: ${background}"><rect width="100%" height="100%" fill="${background}"/><g transform="translate(${-bounds.x + padding} ${-bounds.y + padding})">${content}</g></svg>`;
 		const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
 		const image = new Image();
@@ -2225,7 +2252,7 @@
 	function toggleTheme(): void {
 		userSettingsStorage.update((settings) => ({
 			...settings,
-			theme: settings.theme === 'dark' ? 'light' : 'dark'
+			theme: isDarkTheme(settings.theme) ? 'light' : 'dark'
 		}));
 	}
 </script>
@@ -2621,10 +2648,12 @@
 					<WhiteboardIcon name="grid" size={18} /><span>Canvas grid</span>
 					<span class:enabled={showGrid} class="switch"><span></span></span>
 				</button>
-				<button class="menu-item" onclick={toggleTheme}>
-					<WhiteboardIcon name={isDark ? 'sun' : 'moon'} size={18} />
-					<span>{isDark ? 'Light mode' : 'Dark mode'}</span>
-				</button>
+				{#if !hideWebOnlyActions}
+					<button class="menu-item" onclick={toggleTheme}>
+						<WhiteboardIcon name={isDark ? 'sun' : 'moon'} size={18} />
+						<span>{isDark ? 'Light mode' : 'Dark mode'}</span>
+					</button>
+				{/if}
 				<button class="menu-item danger" onclick={newBoard}>
 					<WhiteboardIcon name="trash" size={18} /><span>Clear canvas</span>
 				</button>
@@ -2694,7 +2723,9 @@
 	{/if}
 
 	<div class="top-actions">
-		<button class="share-button" onclick={openShareDialog}>Share</button>
+		{#if !hideWebOnlyActions}
+			<button class="share-button" onclick={openShareDialog}>Share</button>
+		{/if}
 		<button
 			class:active={showLibrary}
 			class="square-button"
@@ -2998,7 +3029,7 @@
 		bind:this={boardInput}
 		class="hidden-input"
 		type="file"
-		accept="application/json,.json"
+		accept=".excalidraw,application/json,.json"
 		aria-label="Open a whiteboard file"
 		onchange={handleBoardFile}
 	/>
@@ -3025,7 +3056,7 @@
 		--border: var(--color-border, rgba(0, 0, 0, 0.1));
 		container-type: inline-size;
 		position: fixed;
-		inset: 0;
+		inset: var(--titlebar-height, 0px) 0 0 0;
 		z-index: 1000;
 		overflow: hidden;
 		overscroll-behavior: none;
@@ -3288,7 +3319,7 @@
 		top: 56px;
 		left: 0;
 		width: 260px;
-		max-height: calc(100dvh - 88px);
+		max-height: calc(100dvh - var(--titlebar-height, 0px) - 88px);
 		overflow-y: auto;
 	}
 
@@ -3646,7 +3677,7 @@
 		position: relative;
 		z-index: 1;
 		width: min(480px, 100%);
-		max-height: calc(100dvh - 40px);
+		max-height: calc(100dvh - var(--titlebar-height, 0px) - 40px);
 		padding: 30px;
 		border: 1px solid var(--border);
 		border-radius: 18px;
@@ -3806,7 +3837,7 @@
 			transform: translateX(-50%);
 			width: calc(100% - 24px);
 			max-width: 560px;
-			max-height: calc(100dvh - 208px);
+			max-height: calc(100dvh - var(--titlebar-height, 0px) - 208px);
 			display: flex;
 			flex-direction: row;
 			align-items: flex-start;

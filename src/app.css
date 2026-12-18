@@ -19,7 +19,7 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --color-bg: #443835;
+  --color-bg: #1e1f22;
   --color-second-bg: rgba(0,0,0,0.25);
   --color-third-bg: rgba(0,0,0,0.1);
   --color-surface: rgba(255, 255, 255, 0.05);
@@ -53,6 +53,15 @@
   --hl-string: #a5d6ff;
   --hl-builtin: #d2a8ff;
   --color-code-bg: #161b22;
+
+  /* Whiteboard canvas; theme packs may override it. */
+  --whiteboard-bg: #1e1f22;
+}
+
+/* Warm: the original brown dark palette, layered on top of dark. */
+:root[data-theme='dark'][data-palette='warm'] {
+  --color-bg: #443835;
+  --whiteboard-bg: #443835;
 }
 
 :root,
@@ -93,6 +102,8 @@
   --hl-string: #0a3069;
   --hl-builtin: #953800;
   --color-code-bg: #f6f8fa;
+
+  --whiteboard-bg: #ffffff;
 }
 
 /* Common Markdown/Prose Styles (GitHub-like) */
@@ -694,6 +705,39 @@ body {
   background-color: var(--color-bg);
   color: var(--color-text-secondary);
   line-height: 1.6;
+}
+
+/*
+  macOS desktop app: the native title bar is transparent (overlay) so the
+  theme background runs behind the traffic lights. The desktop shell sets
+  data-titlebar="overlay" before the page loads; full-height layouts subtract
+  --titlebar-height so nothing slides under the strip.
+*/
+:root {
+  --titlebar-height: 0px;
+}
+
+:root[data-titlebar='overlay'] {
+  --titlebar-height: 28px;
+}
+
+:root[data-titlebar='overlay'] body {
+  padding-top: var(--titlebar-height);
+}
+
+.titlebar-drag {
+  display: none;
+}
+
+:root[data-titlebar='overlay'] .titlebar-drag {
+  display: block;
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: var(--titlebar-height);
+  background-color: var(--color-bg);
+  z-index: 2147483000;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 h1,

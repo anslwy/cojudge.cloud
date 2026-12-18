@@ -29,9 +29,9 @@
 
 - **Honest practice.** Nothing to reach for when a problem gets hard: no AI, no hints tab, no solutions forum (until you open the reference solution yourself).
 - **Works anywhere.** On a plane, on a train, on a locked-down network, or with Wi-Fi off on purpose. Everything runs on your machine.
-- **A real judge.** 151 built-in problems (plus more from [problem packs](https://github.com/cojudge/plugins)) with sample tests, hidden tests and reference solutions, judged in Docker sandboxes, with a step debugger and a visualizer. All problems are tested for all programming languages we support
+- **8 programming languages.** Java, C++, Python, TypeScript, Rust, C#, Go and PHP.
+- **A real judge.** 151 built-in problems (plus more from [problem packs](https://github.com/cojudge/plugins)) with sample tests, hidden tests and reference solutions, judged in Docker sandboxes, with a step debugger and a visualizer. For all 8 languages you can install [local runtimes](https://github.com/cojudge/plugins) to solve problems without Docker. All problems are tested for all programming languages we support.
 - **Free and open source.** MIT-licensed. Your code and progress stay local.
-
 
 ## Features
 
@@ -74,8 +74,8 @@ Courses grouped by pattern, with solved counts per category, bookmarks and searc
 </tr>
 <tr>
 <td width="40%" valign="middle">
-<h3>Problem packs (plugins)</h3>
-Add problems and courses from any GitHub repo, public or private: <code>cojudge plugin install leetcode-1000</code>, or one click on the Plugins page. Enable, disable, upgrade or remove packs at any time; installed packs work offline. <a href="https://github.com/cojudge/plugins#create-your-own-problem-set">Create your own</a>
+<h3>Plugins</h3>
+Explore our official plugins or <a href="docs/PLUGINS.md">create your own</a>. Install different runtimes, themes and problem packs to customize Cojudge to the way works best for you. Installed plugins work fully offline.
 </td>
 <td width="60%">
 <img src="screenshots/plugins.jpg" alt="Plugins page" width="100%" />
@@ -101,8 +101,7 @@ You also need [Docker](https://docs.docker.com/get-docker/) running to judge cod
 ## Highlights
 
 - **151 built-in problems** in two courses (Blind 75, NeetCode 150), each with sample tests, hidden tests and a reference solution
-- **Problem packs (plugins)**: add more problems and courses from any GitHub repo, public or private, with `cojudge plugin` or the in-app Plugins page. Official packs: [Basic 50](https://github.com/cojudge/basic-50) for beginners, [NeetCode 250](https://github.com/cojudge/neetcode-250) and the 950-problem [LeetCode 1000](https://github.com/cojudge/leetcode-1000). Installed packs work offline. [Browse packs or create your own](https://github.com/cojudge/plugins)
-- **8 languages for every problem**: Java, C++, Python, TypeScript, Rust, C#, Go and PHP
+- **Problem packs (plugins)**: add more problems and courses from any GitHub repo, public or private, with `cojudge plugin` or the in-app Plugins page. Official packs: [Basic 50](https://github.com/cojudge/basic-50) for beginners, [NeetCode 250](https://github.com/cojudge/neetcode-250) the 950-problem [LeetCode 1000](https://github.com/cojudge/leetcode-1000), and the [CSES Problem Set](https://github.com/cojudge/cses) (394 stdin/stdout problems). Installed packs work offline. [Browse packs or create your own](https://github.com/cojudge/plugins)
 - **Debugger** for all 8 languages, plus a data-structure visualizer
 - **Custom test cases**: add your own inputs and compare the expected output with yours
 - **Dynamic judging**: each problem can use custom `isCorrect(output)` logic, so any valid answer passes, not just one exact string
@@ -118,7 +117,7 @@ You also need [Docker](https://docs.docker.com/get-docker/) running to judge cod
 ## Requirements
 
 - Node.js (v18+) and npm for CLI or source installs; desktop releases bundle Node.js
-- Docker (installed and running, only required while judging)
+- Docker (installed and running, only required while judging) for the debugger feature, otherwise all languages can be installed via [runtime plugins](https://github.com/cojudge/plugins) for judging without Docker
 
 ## Quickstart
 
@@ -139,9 +138,9 @@ Desktop builds bundle Node.js; Docker is only required when running, submitting,
 - **Alternatives / manual downloads**:
   - **Windows** (winget):
     ```powershell
-    winget install -e --id Cojudge.Cojudge
+    winget install -e --id Cojudge.Cojudge --source winget
     ```
-    Update with `winget upgrade Cojudge.Cojudge`.
+    Update with `winget upgrade Cojudge.Cojudge --source winget`.
   - **Manual installers**: `.dmg`, `-setup.exe`, `.deb`, `.rpm`, and `.AppImage` are also attached to [GitHub Releases](https://github.com/cojudge/cojudge/releases). On macOS, browser-downloaded `.dmg`s are ad-hoc signed and require `xattr -dr com.apple.quarantine /Applications/Cojudge.app` after dragging to `/Applications`.
 
 #### CLI
@@ -268,6 +267,7 @@ cojudge plugin search                  # browse the catalog
 cojudge plugin install basic-50        # 50 beginner problems: if/else, loops, arrays, strings, recursion
 cojudge plugin install neetcode-250    # NeetCode 150 plus 100 more
 cojudge plugin install leetcode-1000   # 950-problem archive grouped by pattern
+cojudge plugin install cses            # CSES Problem Set: 394 stdin/stdout problems
 cojudge plugin install owner/repo      # any GitHub repo, including private ones (after `gh auth login` or with GH_TOKEN)
 ```
 

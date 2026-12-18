@@ -9,9 +9,13 @@
     import SaveStatus from "./SaveStatus.svelte";
     import GameModeTimer from "./GameModeTimer.svelte";
     import DockerSettingsModal from "./DockerSettingsModal.svelte";
+    import HoverCopy from "./HoverCopy.svelte";
+    import LocalRuntimeLink from "./LocalRuntimeLink.svelte";
+    import { showAlert } from "$lib/dialogs";
     import userStore from "$lib/stores/userStore";
     import { isDesktopRuntime } from "$lib/firebaseSettings";
     import { isDebugSupported, type ProgrammingLanguage } from "$lib/utils/util";
+    import { stripTruncationNote, truncateForDisplay } from "$lib/stdioCompare";
     export let problem: any;
     export let code: string;
     export let language: ProgrammingLanguage = "java";
@@ -56,6 +60,13 @@
     // Docker image status for the selected language
     let imageStatus: "unknown" | "present" | "absent" = "unknown";
     let isDockerRunning = true;
+    /** Running on a local runtime plugin: the debugger still needs Docker. */
+    let localEngine = false;
+    let installedRuntime: { id: string; enabled: boolean } | null = null;
+    /** Where answers get checked when this language runs on a local runtime. */
+    let grader: "local" | "docker" | "disabled" | "missing" | null = null;
+    let graderPlugin: { id: string; source: string } | null = null;
+    let graderInstalling = false;
     let isCheckingDocker = false;
     let showDockerSettings = false;
     let isDesktopMode = browser && isDesktopRuntime();
@@ -225,6 +236,62 @@
     });
 
     // Image status helpers
+    onMount(() => {
+        const onEngineChanged = () => refreshImageStatus();
+        window.addEventListener('cojudge:engine-changed', onEngineChanged);
+        return () => window.removeEventListener('cojudge:engine-changed', onEngineChanged);
+    });
+
+    async function enableGrader() {
+        if (!graderPlugin) return;
+        try {
+            const res = await fetch("/api/plugins", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "enable", id: graderPlugin.id }),
+            });
+            if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+            window.dispatchEvent(new CustomEvent("cojudge:engine-changed", { detail: { language: "java" } }));
+        } catch (e: any) {
+            void showAlert(`Could not turn on the grader: ${e?.message ?? e}`, { title: "Grader unchanged" });
+        }
+    }
+
+    async function installGrader() {
+        if (!graderPlugin || graderInstalling) return;
+        graderInstalling = true;
+        try {
+            const res = await fetch("/api/plugins", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "install", source: graderPlugin.source }),
+            });
+            if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+            // Poll until the grader is usable, then the Run/Submit buttons return.
+            let polls = 0;
+            const poll = setInterval(async () => {
+                // Give up after ~10 minutes (e.g. the install failed): offer the button again.
+                if (++polls > 150) {
+                    clearInterval(poll);
+                    graderInstalling = false;
+                    return;
+                }
+                try {
+                    const st = await (await fetch(`/api/image/status?language=${encodeURIComponent(language)}`)).json();
+                    if (st.grader === "missing") return;
+                    grader = st.grader ?? null;
+                } catch {
+                    return;
+                }
+                clearInterval(poll);
+                graderInstalling = false;
+            }, 4000);
+        } catch (e: any) {
+            graderInstalling = false;
+            void showAlert(`Could not start the grader install: ${e?.message ?? e}`, { title: "Grader not installed" });
+        }
+    }
+
     async function refreshImageStatus() {
         if (isCheckingDocker) return;
         isCheckingDocker = true;
@@ -236,6 +303,10 @@
             if (!res.ok) throw new Error("status request failed");
             const body = await res.json();
             isDockerRunning = body.docker !== false;
+            localEngine = body.local === true;
+            installedRuntime = body.runtime ?? null;
+            grader = body.grader ?? null;
+            graderPlugin = body.graderPlugin ?? null;
             imageStatus = body.present ? "present" : "absent";
             imageName = body.image || "";
 
@@ -436,7 +507,9 @@
                 k !== "correctAnswer" &&
                 k !== "isCorrect"
             )
-                newCase[k] = v;
+                // Never copy a display-truncation note into a real input
+                // (older servers truncated stdio stdin for display).
+                newCase[k] = typeof v === "string" ? stripTruncationNote(v) : v;
         });
         const pushed = { ...newCase, output: null, logs: "", error: null };
         testCaseResults = [...testCaseResults, pushed];
@@ -458,12 +531,15 @@
         const target = e.target as HTMLTextAreaElement;
         let raw = target.value;
         let parsed: any = raw;
-        // Try to parse JSON-friendly values (numbers, arrays, objects)
-        try {
-            parsed = JSON.parse(raw);
-        } catch (err) {
-            // keep as string if JSON.parse fails
-            parsed = raw;
+        // Try to parse JSON-friendly values (numbers, arrays, objects).
+        // stdio problems keep raw stdin text verbatim.
+        if (!isStdio) {
+            try {
+                parsed = JSON.parse(raw);
+            } catch (err) {
+                // keep as string if JSON.parse fails
+                parsed = raw;
+            }
         }
 
         testCaseResults = testCaseResults.map((tc: any, idx: number) => {
@@ -481,6 +557,13 @@
         } catch {
             return String(value);
         }
+    }
+
+    // Read-only views (Output tab / submission inputs) cap long values for
+    // display. The underlying test-case data stays intact, so editing,
+    // persisting, re-running, and "Use Test Case" never see the note.
+    function stringifyForDisplay(value: any): string {
+        return truncateForDisplay(stringifyForTextarea(value));
     }
 
     // Resolve numNodes for a parameter based on its numNodesRef in problem.params
@@ -507,6 +590,8 @@
             return null;
         }
     }
+
+    $: isStdio = problem?.mode === "stdio";
 
     // A reactive statement to get the currently selected test case
     $: activeTestCase = testCaseResults[activeTestCaseIndex];
@@ -795,7 +880,6 @@
                         break;
                     }
                     if (!body.accepted) {
-                        runningMessage = `Failed on Test ${tcNo + 1}`;
                         status = "failed";
                         const results: any[] = body.results || [];
                         let localFailIndex = 0;
@@ -807,6 +891,7 @@
                         }
                         const failing = results[localFailIndex] || {};
                         const globalIndex = tcNo + localFailIndex;
+                        runningMessage = `Failed on Test ${globalIndex + 1}`;
                         submissionFailure = {
                             type: "failed",
                             index: globalIndex,
@@ -1117,7 +1202,11 @@
                     problemId: problem.id,
                     language,
                     code,
-                    testCases: buildPayloadTestCases(),
+                    // stdio debug runs the whole program once on the selected
+                    // test case's stdin (playground-style, no harness).
+                    testCases: isStdio
+                        ? buildPayloadTestCases().slice(activeTestCaseIndex, activeTestCaseIndex + 1)
+                        : buildPayloadTestCases(),
                     debugLines: debugBreakpoints,
                 }),
             });
@@ -1174,6 +1263,7 @@
                 debugJobId = null;
                 debugState = null;
                 if (body.status === "completed") {
+                    applyStdioDebugOutput(body.output);
                     activeMainTab = "output";
                 } else if (body.status === "stopped") {
                     activeMainTab = "testcase";
@@ -1212,6 +1302,7 @@
                         debugJobId = null;
                         debugState = null;
                         if (body.status === "completed") {
+                            applyStdioDebugOutput(body.output);
                             activeMainTab = "output";
                         }
                     }
@@ -1237,6 +1328,20 @@
             clearInterval(debugPollInterval);
             debugPollInterval = null;
         }
+    }
+
+    // stdio debug sessions are playground-style: no judged results come back,
+    // so carry the program's stdout into the selected test case's output.
+    function applyStdioDebugOutput(output: unknown) {
+        if (!isStdio || typeof output !== "string") return;
+        const cleaned = output
+            .split("\n")
+            .filter((l: string) => l.trim() !== "---" && !l.startsWith(":::"))
+            .join("\n");
+        testCaseResults = testCaseResults.map((tc: any, idx: number) =>
+            idx === activeTestCaseIndex ? { ...tc, output: cleaned } : tc
+        );
+        hasRunOnce = true;
     }
 
     function applyDebugResults(results: any[]) {
@@ -1414,16 +1519,18 @@
                         {#each Object.entries(activeTestCase) as [key, value]}
                             {#if problem.params.find((x: any) => x.name === key)}
                                 <label for={key}>{key} =</label>
-                                <textarea
-                                    id={key}
-                                    rows="1"
-                                    {...{ autocorrect: "off" }}
-                                    autocapitalize="off"
-                                    autocomplete="off"
-                                    spellcheck="false"
-                                    on:input={(e) => updateCaseValue(key, e)}
-                                    >{stringifyForTextarea(value)}</textarea
-                                >
+                                <HoverCopy text={stringifyForTextarea(value)} label="Copy {key}">
+                                    <textarea
+                                        id={key}
+                                        rows={isStdio ? 6 : 1}
+                                        {...{ autocorrect: "off" }}
+                                        autocapitalize="off"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        on:input={(e) => updateCaseValue(key, e)}
+                                        >{stringifyForTextarea(value)}</textarea
+                                    >
+                                </HoverCopy>
                                 {#if problem.params.find((x: any) => x.name === key)?.visualizeType}
                                     <div class="viz-wrap">
                                         <Visualization
@@ -1474,10 +1581,11 @@
                             {#each Object.entries(activeTestCase) as [key, value]}
                                 {#if problem.params.find((x: any) => x.name === key)}
                                     <label for={key}>{key} =</label>
-                                    <pre
-                                        class="result-output">{stringifyForTextarea(
+                                    <HoverCopy text={stringifyForDisplay( value, )}>
+                                        <pre class="result-output">{stringifyForDisplay(
                                             value,
                                         )}</pre>
+                                    </HoverCopy>
                                     {#if problem.params.find((x: any) => x.name === key)?.visualizeType}
                                         <div class="viz-wrap">
                                             <Visualization
@@ -1499,17 +1607,20 @@
                         <span class="result-title">Your Answer</span>
                         {#if activeTestCase.error}
                             <span class="result-status error">Error</span>
-                            <pre
-                                class="result-output error">{activeTestCase.error}</pre>
+                            <HoverCopy text={activeTestCase.error}>
+                                <pre class="result-output error">{activeTestCase.error}</pre>
+                            </HoverCopy>
                         {:else}
                             <span class="result-status"></span>
-                            <pre
-                                class="result-output">{activeTestCase.output}</pre>
+                            <HoverCopy text={activeTestCase.output}>
+                                <pre class="result-output">{activeTestCase.output}</pre>
+                            </HoverCopy>
                         {/if}
                         {#if activeTestCase.correctAnswer}
                             <span class="result-title">Correct Answer</span>
-                            <pre
-                                class="result-output">{activeTestCase.correctAnswer}</pre>
+                            <HoverCopy text={activeTestCase.correctAnswer}>
+                                <pre class="result-output">{activeTestCase.correctAnswer}</pre>
+                            </HoverCopy>
                         {/if}
                     </div>
                 {/if}
@@ -1541,8 +1652,10 @@
                 {#if activeTestCase}
                     <div class="result-item">
                         <span class="result-title">Console</span>
-                        <pre class="result-output">{activeTestCase.logs ||
+                        <HoverCopy text={activeTestCase.logs || ""}>
+                            <pre class="result-output">{activeTestCase.logs ||
                                 ""}</pre>
+                        </HoverCopy>
                     </div>
                 {/if}
             </div>
@@ -1562,12 +1675,17 @@
                                 {#if submissionFailure.testCase[p.name] !== undefined}
                                     <div class="kv-row">
                                         <div>{p.name}:</div>
-                                        <pre
-                                            class="result-output">{JSON.stringify(
-                                                submissionFailure.testCase[
-                                                    p.name
-                                                ],
-                                            )}</pre>
+                                        <HoverCopy text={isStdio ? stringifyForDisplay(submissionFailure.testCase[p.name]) : (JSON.stringify(submissionFailure.testCase[p.name]) ?? "")}>
+                                            <pre class="result-output">{isStdio
+                                                ? stringifyForDisplay(submissionFailure.testCase[p.name])
+                                                : truncateForDisplay(
+                                                      JSON.stringify(
+                                                          submissionFailure.testCase[
+                                                              p.name
+                                                          ],
+                                                      ) ?? "",
+                                                  )}</pre>
+                                        </HoverCopy>
                                     </div>
                                 {/if}
                             {/each}
@@ -1593,18 +1711,21 @@
                                 {#if getCrashHint(submissionFailure.error)}
                                     <pre class="result-output hint">{getCrashHint(submissionFailure.error)}</pre>
                                 {/if}
-                                <pre
-                                    class="result-output error">{submissionFailure.error}</pre>
+                                <HoverCopy text={submissionFailure.error}>
+                                    <pre class="result-output error">{submissionFailure.error}</pre>
+                                </HoverCopy>
                             {:else}
                                 <span class="result-status"></span>
-                                <pre
-                                    class="result-output">{submissionFailure.yourAnswer}</pre>
+                                <HoverCopy text={submissionFailure.yourAnswer}>
+                                    <pre class="result-output">{submissionFailure.yourAnswer}</pre>
+                                </HoverCopy>
                             {/if}
                         </div>
                         <div class="result-item">
                             <span class="result-title">Correct Answer</span>
-                            <pre
-                                class="result-output">{submissionFailure.expectedAnswer}</pre>
+                            <HoverCopy text={submissionFailure.expectedAnswer}>
+                                <pre class="result-output">{submissionFailure.expectedAnswer}</pre>
+                            </HoverCopy>
                         </div>
                     {/if}
                 </div>
@@ -1701,7 +1822,9 @@
                 {#if debugState.error}
                     <div class="result-item">
                         <span class="result-status error">Error</span>
-                        <pre class="result-output error">{debugState.error}</pre>
+                        <HoverCopy text={debugState.error}>
+                            <pre class="result-output error">{debugState.error}</pre>
+                        </HoverCopy>
                     </div>
                 {/if}
             </div>
@@ -1965,6 +2088,20 @@
                     </svg>
                     Checking Docker...
                 </div>
+            {:else if grader === "disabled" && graderPlugin}
+                <div class="docker-error-msg">
+                    The grader is set to Docker.
+                    <button class="link-btn" on:click={enableGrader} style="margin-left: 0.5rem;" title="Grade answers with the local Java runtime">Use local grader</button>
+                </div>
+            {:else if grader === "missing" && graderPlugin}
+                <div class="docker-error-msg">
+                    {#if graderInstalling}
+                        Installing the grader… <a class="link-btn" href="/plugins" style="margin-left: 0.5rem;">See progress</a>
+                    {:else}
+                        Checking answers needs the grader (~130 MB).
+                        <button class="link-btn" on:click={installGrader} style="margin-left: 0.5rem;" title="Installs the Java runtime used to check answers">Install grader</button>
+                    {/if}
+                </div>
             {:else if !isDockerRunning}
                 <div class="docker-error-msg">
                     Docker engine not detected.
@@ -1980,6 +2117,7 @@
                             style="margin-left: 0.5rem;">Configure</button
                         >
                     {/if}
+                    <LocalRuntimeLink {language} runtime={installedRuntime} />
                 </div>
             {:else}
                 <!-- Runtime image presence indicator + action -->
@@ -2127,11 +2265,11 @@
                     </span>
                 {/if}
                 {#if isDebugSupported(language)}
-                    <Tooltip text={debugBreakpoints.length === 0 ? "No breakpoint selected" : "Run in Debug mode"}>
+                    <Tooltip text={localEngine ? "Debugging needs Docker for now" : debugBreakpoints.length === 0 ? "No breakpoint selected" : "Run in Debug mode"}>
                         <button
                             class="btn btn-debug"
                             on:click={handleDebugRun}
-                            disabled={isLoading || !!debugJobId || debugBreakpoints.length === 0}
+                            disabled={localEngine || isLoading || !!debugJobId || debugBreakpoints.length === 0}
                             aria-label="Debug"
                         >
                             Debug
@@ -2343,8 +2481,12 @@
 
     .buttons {
         display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
         align-items: center;
         gap: var(--spacing-2);
+        min-width: 0;
+        margin-left: auto;
     }
     .layout-toggles {
         display: flex;
@@ -2355,6 +2497,8 @@
         display: flex;
         flex-shrink: 0;
         margin-top: auto;
+        flex-wrap: wrap;
+        row-gap: var(--spacing-2);
         justify-content: space-between;
         align-items: center;
         padding: var(--spacing-2) var(--spacing-3);
@@ -2406,6 +2550,8 @@
         cursor: pointer;
         transition: all 0.2s ease-in-out;
         margin-left: var(--spacing-2);
+        flex-shrink: 0;
+        white-space: nowrap;
     }
     .btn:hover {
         transform: translateY(-2px);
@@ -2447,6 +2593,7 @@
     }
     .metrics {
         display: inline-flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 12px;
         margin-left: 12px;

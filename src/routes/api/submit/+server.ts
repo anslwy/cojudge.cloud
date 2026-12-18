@@ -3,6 +3,7 @@ import type { RequestHandler } from './$types';
 import fs from 'fs/promises';
 import vm from 'vm';
 import { ensureUserContentSeeded, resolveProblemFile } from '$lib/server/contentPaths';
+import { GRADER_MISSING_MESSAGE } from '$lib/server/grader';
 import { getMarkerResponses, prepareMarker, type PreparedMarker } from '../../../lib/markerRunner';
 import { ProgramRunner } from '$lib/runners/ProgramRunner';
 import { JavaRunner } from '$lib/runners/JavaRunner';
@@ -14,6 +15,7 @@ import { GoRunner } from '$lib/runners/GoRunner';
 import { PhpRunner } from '$lib/runners/PhpRunner';
 import { TypeScriptRunner } from '$lib/runners/TypeScriptRunner';
 import { TIMEOUT_MESSAGE, annotateCrashSignal, type JobStatus } from '$lib/utils/util';
+import { isStdioProblem, judgeStdio, loadChecker, loadOfficialTests, timeLimitSeconds, toPanelResult } from '$lib/server/stdioProblem';
 
 type SubmitResult = {
     accepted?: boolean;
@@ -60,6 +62,11 @@ async function executeSubmit(problemId: string, language: string, code: string, 
         const problemPath = await resolveProblemFile(problemId, 'metadata.json');
         const problemContent = await fs.readFile(problemPath, 'utf-8');
         const problemData = JSON.parse(problemContent);
+
+        if (isStdioProblem(problemData)) {
+            await executeStdioSubmit(problemId, problemData, language, code, job);
+            return;
+        }
 
         let officialTestsPath = await resolveProblemFile(problemId, 'official-tests.json');
         let testCases: any[] = [];
@@ -240,7 +247,9 @@ async function executeSubmit(problemId: string, language: string, code: string, 
                     preparedMarker
                 );
                 preparedMarker = null;
-            } catch (e) {
+            } catch (e: any) {
+                // No grader at all is not a wrong answer: surface it as the run error.
+                if (e?.message === GRADER_MISSING_MESSAGE) throw e;
                 markerResponses = testCases.map((_, i) => ({
                     actualAnswer: parsed[i]?.output ?? '',
                     correctAnswer: parsed[i]?.output ?? '',
@@ -259,11 +268,11 @@ async function executeSubmit(problemId: string, language: string, code: string, 
             ...tc,
             output: parsed[index]?.error ? parsed[index].output : ((markerResponses[index] as any)?.actualAnswer ?? markerResponses[index]?.output ?? 'No output'),
             logs: markerResponses[index]?.logs ?? '',
-            isCorrect: markerResponses[index].isCorrect,
-            correctAnswer: markerResponses[index].correctAnswer,
+            isCorrect: markerResponses[index]?.isCorrect ?? false,
+            correctAnswer: markerResponses[index]?.correctAnswer ?? '',
             error: null
         }));
-        const accepted = markerResponses.every((m: any) => m.isCorrect);
+        const accepted = markerResponses.length === testCases.length && markerResponses.every((m: any) => m.isCorrect);
         job.result = { accepted, totalTc, passedTc: (job.result?.passedTc ? job.result?.passedTc : 0) + testCases.length, results: finalResponse };
         job.status = 'completed';
     } catch (error: any) {
@@ -293,6 +302,41 @@ async function executeSubmit(problemId: string, language: string, code: string, 
             job.status = 'error';
         }
     }
+}
+
+/**
+ * stdio problems run every official test in one job (one compile), stopping
+ * at the first failure. A TLE is reported as a failed result rather than via
+ * `timeout`, so the UI shows the right test number.
+ */
+async function executeStdioSubmit(problemId: string, problemData: any, language: string, code: string, job: SubmitJob) {
+    const tests = await loadOfficialTests(problemId);
+    const totalTc = tests.length;
+    job.result = { totalTc, passedTc: 0 };
+    const results = await judgeStdio({
+        language,
+        code,
+        inputs: tests.map((t) => t.input),
+        expected: tests.map((t) => t.output),
+        timeLimitSec: timeLimitSeconds(problemData, language),
+        compare: problemData.compare,
+        checkerCode: await loadChecker(problemId),
+        stopOnFailure: true,
+        onProgress: (done) => { job.result = { totalTc, passedTc: done }; },
+    });
+    job.executionTimeMs = Math.max(0, ...results.map((r) => r.timeMs));
+    const passedTc = results.filter((r) => r.verdict === 'AC').length;
+    if (passedTc === totalTc) {
+        job.result = { accepted: true, allAccepted: true, totalTc, passedTc, results: [] };
+    } else {
+        job.result = {
+            accepted: false,
+            totalTc,
+            passedTc,
+            results: results.map((r, i) => toPanelResult(tests[i].input, r, tests[i].output, problemData.compare === 'checker')),
+        };
+    }
+    job.status = 'completed';
 }
 
 export const POST: RequestHandler = async ({ request }) => {

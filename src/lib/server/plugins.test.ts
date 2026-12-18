@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -193,10 +194,412 @@ describe('plugins', () => {
 		expect(parseProblemId('a/b/c')).toBeNull();
 	});
 
+	/** Gzipped tarball of a pack dir, with the single-top-level layout GitHub uses. */
+	async function tarballOfPack(dir: string): Promise<Buffer> {
+		const tgz = path.join(path.dirname(dir), 'pack.tar.gz');
+		execFileSync('tar', ['-czf', tgz, '-C', path.dirname(dir), path.basename(dir)]);
+		return fs.readFile(tgz);
+	}
+
+	/** Stub fetch so a GitHub install downloads `buf` in two chunks. */
+	function stubGithubDownload(buf: Buffer) {
+		const chunks = [buf.subarray(0, 8), buf.subarray(8)];
+		vi.stubGlobal('fetch', async (url: string) => {
+			const u = String(url);
+			if (u.endsWith('/releases/latest')) {
+				return new Response(
+					JSON.stringify({ tag_name: 'v1.0.0', tarball_url: 'https://codeload.example/pack.tar.gz' }),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (u === 'https://codeload.example/pack.tar.gz') {
+				const stream = new ReadableStream({
+					start(c) {
+						for (const ch of chunks) c.enqueue(ch);
+						c.close();
+					}
+				});
+				return new Response(stream, { status: 200, headers: { 'content-length': String(buf.length) } });
+			}
+			throw new Error(`unexpected fetch ${u}`);
+		});
+	}
+
+	it('reports staging progress for a local install', async () => {
+		const plugins = await import('./plugins');
+		const events: any[] = [];
+		const dir = await makePack(path.join(tmp, 'src'), 'google-prep', {
+			problems: ['a-problem', 'b-problem', 'c-problem'],
+			course: ['a-problem']
+		});
+		await (plugins.install as any)(dir, { onProgress: (p: any) => events.push(p) });
+		// 3 problems + 1 course entry are staged one at a time.
+		const stage = events.filter((p) => p.phase === 'stage');
+		expect(stage[0]).toMatchObject({ current: 0, total: 4, fraction: 0 });
+		expect(stage.at(-1)).toMatchObject({ current: 4, total: 4, fraction: 1 });
+		expect(events.at(-1)).toMatchObject({ phase: 'done', fraction: 1 });
+		expect(plugins.getInstalled('google-prep')).toBeTruthy();
+	});
+
+	it('cancelling during staging keeps the previously installed version', async () => {
+		const plugins = await import('./plugins');
+		const dir = await makePack(path.join(tmp, 'src'), 'google-prep', { problems: ['two-sum'], course: ['two-sum'] });
+		await plugins.install(dir);
+
+		// Same pack id, different content: abort as soon as staging starts.
+		const dir2 = await makePack(path.join(tmp, 'src2'), 'google-prep', { problems: ['two-sum'], course: ['two-sum'] });
+		await makeProblem(path.join(dir2, 'problems', 'two-sum'), 'two-sum', 'New Title');
+		const controller = new AbortController();
+		await expect(
+			(plugins.install as any)(dir2, {
+				signal: controller.signal,
+				onProgress: (p: any) => {
+					if (p.phase === 'stage') controller.abort();
+				}
+			})
+		).rejects.toMatchObject({ name: 'AbortError', message: /cancelled/ });
+
+		const installedDir = plugins.getInstalled('google-prep')!.dir;
+		const meta = JSON.parse(await fs.readFile(path.join(installedDir, 'problems', 'two-sum', 'metadata.json'), 'utf8'));
+		expect(meta.title).toBe('google-prep two-sum');
+	});
+
+	it('reports download progress for a GitHub install', async () => {
+		const plugins = await import('./plugins');
+		const dir = await makePack(path.join(tmp, 'src'), 'google-prep', { problems: ['two-sum'], course: ['two-sum'] });
+		const buf = await tarballOfPack(dir);
+		process.env.GH_TOKEN = 'test-token';
+		stubGithubDownload(buf);
+		try {
+			const events: any[] = [];
+			await (plugins.install as any)('cojudge/google-prep', { onProgress: (p: any) => events.push(p) });
+			const downloads = events.filter((p) => p.phase === 'download');
+			expect(downloads.length).toBeGreaterThan(0);
+			expect(downloads.at(-1)).toMatchObject({ received: buf.length, total: buf.length, fraction: 1 });
+			expect(events.map((p) => p.phase)).toContain('extract');
+			expect(plugins.getInstalled('google-prep')).toBeTruthy();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('cancelling mid-download installs nothing', async () => {
+		const plugins = await import('./plugins');
+		const dir = await makePack(path.join(tmp, 'src'), 'google-prep', { problems: ['two-sum'], course: ['two-sum'] });
+		const buf = await tarballOfPack(dir);
+		process.env.GH_TOKEN = 'test-token';
+		stubGithubDownload(buf);
+		try {
+			const controller = new AbortController();
+			await expect(
+				(plugins.install as any)('cojudge/google-prep', {
+					signal: controller.signal,
+					onProgress: (p: any) => {
+						if (p.phase === 'download' && p.received > 0) controller.abort();
+					}
+				})
+			).rejects.toMatchObject({ name: 'AbortError', message: /cancelled/ });
+			expect(plugins.getInstalled('google-prep')).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('rejects plugins containing symlinks', async () => {
 		const plugins = await import('./plugins');
 		const dir = await makePack(path.join(tmp, 'src'), 'sneaky', { problems: ['p'], course: ['p'] });
 		await fs.symlink('/etc/passwd', path.join(dir, 'problems', 'p', 'statement.md'));
 		await expect(plugins.install(dir)).rejects.toThrow(/symlink/);
+	});
+
+	it('installs a runtime plugin: downloads, verifies and unpacks this platform\'s build', async () => {
+		const plugins = await import('./plugins');
+		const { createHash } = await import('node:crypto');
+		// Fake toolchain archive: jdk-x/bin/javac
+		const build = path.join(tmp, 'build');
+		await fs.mkdir(path.join(build, 'jdk-x', 'bin'), { recursive: true });
+		await fs.writeFile(path.join(build, 'jdk-x', 'bin', 'javac'), '#!/bin/sh\n');
+		const tgz = path.join(tmp, 'jdk.tar.gz');
+		execFileSync('tar', ['-czf', tgz, '-C', build, 'jdk-x']);
+		const bytes = await fs.readFile(tgz);
+		const sha256 = createHash('sha256').update(bytes).digest('hex');
+
+		const src = path.join(tmp, 'src', 'runtime-java');
+		const manifest = (sum: string) => ({
+			id: 'runtime-java', name: 'Java runtime', version: '25.0.5', kind: 'runtime', language: 'java',
+			downloads: { [plugins.platformKey()]: { url: 'https://example.test/jdk.tar.gz', sha256: sum, bin: 'jdk-x/bin' } }
+		});
+		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(new Uint8Array(bytes)));
+
+		await writeJson(path.join(src, 'cojudge-plugin.json'), manifest('0'.repeat(64)));
+		await expect(plugins.install(src)).rejects.toThrow(/checksum mismatch/);
+		expect(plugins.runtimeBinDir('java')).toBeNull();
+
+		await writeJson(path.join(src, 'cojudge-plugin.json'), manifest(sha256));
+		const installed = await plugins.install(src);
+		expect(installed?.kind).toBe('runtime');
+		expect(fetchMock).toHaveBeenCalledWith('https://example.test/jdk.tar.gz', expect.anything());
+		const bin = plugins.runtimeBinDir('java');
+		expect(bin).toBe(path.join(plugins.getPluginsDir(), 'runtime-java', 'runtime', 'jdk-x', 'bin'));
+
+		plugins.setEnabled('runtime-java', false);
+		expect(plugins.runtimeBinDir('java')).toBeNull();
+	});
+
+	it('rejects malformed runtime manifests', async () => {
+		const { validateManifest } = await import('./plugins');
+		const base = { id: 'rt', name: 'rt', version: '1.0.0', kind: 'runtime', language: 'java' };
+		const dl = { url: 'https://x.test/a.tgz', sha256: 'a'.repeat(64), bin: 'jdk/bin' };
+		expect(() => validateManifest({ ...base, kind: 'weird' })).toThrow(/kind/);
+		expect(() => validateManifest({ ...base, language: 'cobol', downloads: { 'linux-x64': dl } })).toThrow(/needs a newer Cojudge.*not cobol/);
+		expect(() => validateManifest({ ...base, downloads: { 'linux-x64': { ...dl, url: 'http://x.test/a' } } })).toThrow(/https/);
+		expect(() => validateManifest({ ...base, downloads: { 'linux-x64': { ...dl, bin: '../../etc' } } })).toThrow(/relative/);
+		expect(() => validateManifest({ ...base, downloads: { 'linux-x64': { ...dl, sha256: 'nope' } } })).toThrow(/sha256/);
+		expect(validateManifest({ id: 'p', name: 'p', version: '1.0.0' }).kind).toBe('problems');
+	});
+
+	it('installs theme packs and exposes them with their CSS', async () => {
+		const plugins = await import('./plugins');
+		const src = path.join(tmp, 'src', 'theme-neon');
+		await writeJson(path.join(src, 'cojudge-plugin.json'), {
+			id: 'theme-neon', name: 'Neon', version: '1.0.0', kind: 'theme'
+		});
+		await writeJson(path.join(src, 'theme.json'), {
+			base: 'dark',
+			label: 'Neon',
+			variables: { '--color-bg': '#06070f', '--color-primary': '#00f0ff' },
+			editor: {
+				rules: [{ token: 'keyword', foreground: '#ff2bd6', fontStyle: 'italic' }],
+				colors: { 'editor.background': '#06070f' }
+			}
+		});
+		const installed = await plugins.install(src);
+		expect(installed?.kind).toBe('theme');
+
+		const themes = plugins.listThemes();
+		expect(themes.map((t) => t.id)).toEqual(['theme-neon']);
+		expect(themes[0]).toMatchObject({ label: 'Neon', base: 'dark' });
+		// Monaco rule colours drop the '#'; editor colours keep it.
+		expect(themes[0].editor.rules[0]).toEqual({ token: 'keyword', foreground: 'ff2bd6', fontStyle: 'italic' });
+		expect(plugins.themesCss(themes)).toContain(
+			':root[data-theme][data-palette="theme-neon"]{--color-bg:#06070f;--color-primary:#00f0ff}'
+		);
+
+		// Disabled or uninstalled packs stop being offered (and their CSS).
+		plugins.setEnabled('theme-neon', false);
+		expect(plugins.listThemes()).toEqual([]);
+		expect(plugins.themesCss()).toBe('');
+		plugins.uninstall('theme-neon');
+		expect(plugins.listThemes()).toEqual([]);
+	});
+
+	it('rejects theme packs without a valid theme.json', async () => {
+		const plugins = await import('./plugins');
+		const src = path.join(tmp, 'src', 'theme-broken');
+		await writeJson(path.join(src, 'cojudge-plugin.json'), { id: 'theme-broken', name: 'Broken', version: '1.0.0', kind: 'theme' });
+		await expect(plugins.install(src)).rejects.toThrow(/needs theme\.json/);
+
+		// A value that would escape the generated rule is refused outright.
+		await writeJson(path.join(src, 'theme.json'), { base: 'dark', variables: { '--color-bg': 'red;} body{display:none' } });
+		await expect(plugins.install(src)).rejects.toThrow(/plain colour/);
+
+		await writeJson(path.join(src, 'theme.json'), { base: 'neon', variables: {} });
+		await expect(plugins.install(src)).rejects.toThrow(/base must be/);
+	});
+
+	it('refuses a theme pack that reuses a built-in theme id', async () => {
+		const plugins = await import('./plugins');
+		const src = path.join(tmp, 'src', 'warm');
+		await writeJson(path.join(src, 'cojudge-plugin.json'), { id: 'warm', name: 'Warm', version: '1.0.0', kind: 'theme' });
+		await writeJson(path.join(src, 'theme.json'), { base: 'dark', variables: {} });
+		await expect(plugins.install(src)).rejects.toThrow(/built-in theme id/);
+	});
+
+	it('validates theme data and the manifest kind', async () => {
+		const { validateTheme, validateManifest } = await import('./plugins');
+		expect(validateManifest({ id: 't', name: 'T', version: '1.0.0', kind: 'theme' }).kind).toBe('theme');
+		expect(() => validateManifest({ id: 't', name: 'T', version: '1.0.0', kind: 'weird' })).toThrow(/unknown kind/);
+		expect(validateTheme({ base: 'light', variables: {}, editor: {} })).toMatchObject({ base: 'light', editor: { base: 'vs' } });
+		expect(() => validateTheme({ base: 'light', variables: { '--font-sans': 'x' } })).toThrow(/not a Cojudge theme variable/);
+		expect(() => validateTheme({ base: 'dark', editor: { base: 'solarized' } })).toThrow(/editor\.base/);
+		expect(() => validateTheme({ base: 'dark', editor: { colors: { 'editor.background': 'black' } } })).toThrow(/hex colour/);
+		expect(() => validateTheme({ base: 'dark', editor: { rules: [{ token: 'a', foreground: 'zzz' }] } })).toThrow(/hex colour/);
+	});
+
+	it('lists theme packs from the catalog without offering them as problem packs', async () => {
+		const plugins = await import('./plugins');
+		const index = path.join(tmp, 'index.json');
+		await writeJson(index, {
+			plugins: [{ id: 'google-prep', name: 'Google Prep', source: 'cojudge/google-prep', thumbnail: 'https://example.com/g.png' }],
+			themes: [{ id: 'theme-neon', name: 'Neon', source: 'cojudge/theme-neon', thumbnail: 'javascript:alert(1)' }]
+		});
+		vi.stubEnv('COJUDGE_PLUGIN_INDEX', index);
+		const entries = await plugins.fetchCatalog();
+		expect(entries.map((e) => [e.id, e.kind])).toEqual([
+			['google-prep', 'problems'],
+			['theme-neon', 'theme']
+		]);
+		// Thumbnails pass through only as plain http(s) URLs.
+		expect(entries[0].thumbnail).toBe('https://example.com/g.png');
+		expect(entries[1].thumbnail).toBeUndefined();
+	});
+
+	it('refuses plugins that need a newer Cojudge', async () => {
+		const { assertCompatible, compareVersions } = await import('./plugins');
+		expect(compareVersions('0.12.1', '0.13.0')).toBe(-1);
+		expect(compareVersions('0.13.0', '0.13')).toBe(0);
+		expect(compareVersions('1.0.0', '0.99.9')).toBe(1);
+		const m = { id: 'x', name: 'X', version: '1.0.0', description: '', kind: 'problems' as const, minCojudge: '0.13.0' };
+		expect(() => assertCompatible(m, '0.12.1')).toThrow(/needs Cojudge 0.13.0/);
+		expect(() => assertCompatible(m, '0.13.0')).not.toThrow();
+		expect(() => assertCompatible(m, null)).not.toThrow();
+	});
+
+	it('installs runtime requirements alongside and survives a failed warm-up', async () => {
+		const plugins = await import('./plugins');
+		const { createHash } = await import('node:crypto');
+		const pack = async (top: string, exe: string, name: string) => {
+			const build = path.join(tmp, `build-${top}`);
+			await fs.mkdir(path.join(build, top, 'bin'), { recursive: true });
+			await fs.writeFile(path.join(build, top, 'bin', exe), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+			const file = path.join(tmp, name);
+			execFileSync('tar', [name.endsWith('.xz') ? '-cJf' : '-czf', file, '-C', build, top]);
+			const bytes = await fs.readFile(file);
+			return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+		};
+		const jdk = await pack('jdk-x', 'javac', 'jdk.tar.gz');
+		const zig = await pack('zig-x', 'zig', 'zig.tar.xz');
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) =>
+			new Response(new Uint8Array(String(url).includes('zig') ? zig.bytes : jdk.bytes)));
+
+		const javaSrc = path.join(tmp, 'src', 'runtime-java');
+		await writeJson(path.join(javaSrc, 'cojudge-plugin.json'), {
+			id: 'runtime-java', name: 'Java', version: '1.0.0', kind: 'runtime', language: 'java',
+			downloads: { [plugins.platformKey()]: { url: 'https://x.test/jdk.tar.gz', sha256: jdk.sha256, bin: 'jdk-x/bin' } }
+		});
+		const cppSrc = path.join(tmp, 'src', 'runtime-cpp');
+		await writeJson(path.join(cppSrc, 'cojudge-plugin.json'), {
+			id: 'runtime-cpp', name: 'C++', version: '1.0.0', kind: 'runtime', language: 'cpp',
+			requires: [{ id: 'runtime-java', source: javaSrc, for: 'grading' }],
+			downloads: { [plugins.platformKey()]: { url: 'https://x.test/zig.tar.xz', sha256: zig.sha256, bin: 'zig-x/bin' } }
+		});
+
+		const logs: string[] = [];
+		await plugins.install(cppSrc, { log: (m: string) => logs.push(m) } as any);
+		// .tar.xz unpacked, the grader came along, and the fake zig's failing warm-up only warned.
+		expect(plugins.runtimeBinDir('cpp')).toMatch(/zig-x[\\/]bin$/);
+		expect(plugins.runtimeBinDir('java')).toMatch(/jdk-x[\\/]bin$/);
+		expect(logs.some((l) => /warm-up failed/.test(l))).toBe(true);
+		expect(logs.some((l) => /also needs runtime-java/.test(l))).toBe(true);
+
+		// Already installed requirements are left alone (no second download).
+		const calls = (globalThis.fetch as any).mock.calls.length;
+		await plugins.install(cppSrc);
+		expect((globalThis.fetch as any).mock.calls.length).toBe(calls + 1);
+	});
+});
+
+describe('runtimeEnv', () => {
+	it('strips host toolchain settings and user site-packages', async () => {
+		const { runtimeEnv } = await import('../../../bin/lib/plugins.js');
+		const keys = ['JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'CLASSPATH', 'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH'];
+		for (const k of keys) vi.stubEnv(k, 'host');
+		try {
+			for (const lang of ['java', 'cpp', 'python', 'php', 'typescript', 'go', 'csharp', 'rust']) {
+				const env = runtimeEnv(lang, '/p', '/p/bin');
+				for (const k of keys) expect(env[k], `${lang} ${k}`).toBeUndefined();
+				expect(env.PATH?.startsWith('/p/bin')).toBe(true);
+			}
+			expect(runtimeEnv('python', '/p', '/p/bin').PYTHONNOUSERSITE).toBe('1');
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it('keeps host PHP ini and Node options out of PHP and Bun runs', async () => {
+		const { runtimeEnv } = await import('../../../bin/lib/plugins.js');
+		for (const k of ['PHPRC', 'PHP_INI_SCAN_DIR', 'NODE_OPTIONS', 'NODE_PATH']) vi.stubEnv(k, 'host');
+		try {
+			const php = runtimeEnv('php', '/p', '/p/bin');
+			expect(php.PHPRC).toBeUndefined();
+			expect(php.PHP_INI_SCAN_DIR).toBeUndefined();
+			const ts = runtimeEnv('typescript', '/p', '/p/bin');
+			expect(ts.NODE_OPTIONS).toBeUndefined();
+			expect(ts.NODE_PATH).toBeUndefined();
+			expect(ts.BUN_RUNTIME_TRANSPILER_CACHE_PATH).toBe('0');
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+	it('keeps host Go settings out and never downloads in Go runs', async () => {
+		const { runtimeEnv } = await import('../../../bin/lib/plugins.js');
+		const path = await import('path');
+		for (const k of ['GOROOT', 'GOFLAGS', 'GOOS', 'GOARCH', 'GOTOOLCHAIN', 'GOPROXY']) vi.stubEnv(k, 'host');
+		try {
+			const go = runtimeEnv('go', '/p', '/p/runtime/go/bin');
+			expect(go.GOROOT).toBeUndefined();
+			expect(go.GOFLAGS).toBeUndefined();
+			expect(go.GOOS).toBeUndefined();
+			expect(go.GOARCH).toBeUndefined();
+			expect(go.GOTOOLCHAIN).toBe('local');
+			expect(go.GOPROXY).toBe('off');
+			expect(go.GOENV).toBe('off');
+			expect(go.CGO_ENABLED).toBe('0');
+			expect(go.GOCACHE).toBe(path.join('/p', 'cache', 'go-build'));
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+	it('keeps C# runs on the plugin SDK, offline and without build servers', async () => {
+		const { runtimeEnv } = await import('../../../bin/lib/plugins.js');
+		const path = await import('path');
+		for (const k of ['DOTNET_INSTALL_DIR', 'MSBuildSDKsPath', 'NUGET_PACKAGES']) vi.stubEnv(k, 'host');
+		try {
+			const cs = runtimeEnv('csharp', '/p', '/p/runtime');
+			expect(cs.DOTNET_ROOT).toBe('/p/runtime');
+			expect(cs.DOTNET_INSTALL_DIR).toBeUndefined();
+			expect(cs.MSBuildSDKsPath).toBeUndefined();
+			expect(cs.NUGET_PACKAGES).toBe(path.join('/p', 'cache', 'nuget'));
+			expect(cs.DOTNET_CLI_HOME).toBe(path.join('/p', 'cache', 'dotnet-home'));
+			expect(cs.DOTNET_MULTILEVEL_LOOKUP).toBe('0');
+			expect(cs.DOTNET_CLI_TELEMETRY_OPTOUT).toBe('1');
+			expect(cs.MSBUILDDISABLENODEREUSE).toBe('1');
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+	it('writes a C# project that pins LangVersion 12 and has no package sources', async () => {
+		const { localCsharpProjectFiles, LOCAL_DOTNET_BUILD_ARGS } = await import('../../../bin/lib/plugins.js');
+		const files = localCsharpProjectFiles();
+		expect(files['app.csproj']).toContain('<LangVersion>12</LangVersion>');
+		expect(files['nuget.config']).toContain('<clear />');
+		expect(LOCAL_DOTNET_BUILD_ARGS).toContain('-nodeReuse:false');
+	});
+	it('cleans local C# compiler output for display', async () => {
+		const { cleanDotnetBuildOutput } = await import('../../../bin/lib/plugins.js');
+		expect(cleanDotnetBuildOutput("Solution.cs(8,5): error CS0103: The name 'x' does not exist [/tmp/cojudge-run-a/app.csproj]\nBuild FAILED.\n    6 Warning(s)\n", ''))
+			.toBe("Solution.cs(8,5): error CS0103: The name 'x' does not exist");
+	});
+	it('keeps host Rust settings out of Rust runs', async () => {
+		const { runtimeEnv } = await import('../../../bin/lib/plugins.js');
+		for (const k of ['RUSTFLAGS', 'RUSTC_WRAPPER', 'RUSTUP_TOOLCHAIN']) vi.stubEnv(k, 'host');
+		try {
+			const rs = runtimeEnv('rust', '/p', '/p/runtime/rust/bin');
+			expect(rs.RUSTFLAGS).toBeUndefined();
+			expect(rs.RUSTC_WRAPPER).toBeUndefined();
+			expect(rs.RUSTUP_TOOLCHAIN).toBeUndefined();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+	it('links Rust with the bundled linker on every OS', async () => {
+		const { localRustcArgs } = await import('../../../bin/lib/plugins.js');
+		const linux = localRustcArgs('main.rs', 'main', 'linux', 'x64');
+		expect(linux).toEqual(expect.arrayContaining(['--edition', '2021', '-O', '--target', 'x86_64-unknown-linux-musl', 'linker=rust-lld']));
+		expect(localRustcArgs('main.rs', 'main', 'linux', 'arm64')).toContain('aarch64-unknown-linux-musl');
+		expect(localRustcArgs('main.rs', 'main.exe', 'win32', 'x64')).toEqual(expect.arrayContaining(['linker=rust-lld', 'link-self-contained=yes']));
+		const mac = localRustcArgs('main.rs', 'main', 'darwin', 'arm64');
+		expect(mac).toContain('linker=cojudge-cc');
+		expect(mac).not.toContain('--target');
 	});
 });
