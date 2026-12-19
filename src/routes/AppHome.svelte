@@ -1,3 +1,11 @@
+<script lang="ts" module>
+    // Per-course payloads seen so far, so revisiting a tab doesn't wait for
+    // the server round-trip (#263). Module-level so it survives leaving the
+    // home page (opening a problem / playground) and coming back.
+    type CourseView = { id: string; info: any; problems: any[] };
+    const courseCache = new Map<string, CourseView>();
+</script>
+
 <script lang="ts">
     import { applyCourseOrder, COURSE_ORDER_STORAGE_KEY, moveCourse, parseCourseOrder } from '$lib/courseOrder';
     export let data;
@@ -19,7 +27,7 @@
     import { onDestroy, onMount, tick } from "svelte";
     import { marked } from "marked";
     import { browser } from '$app/environment';
-    import { goto } from '$app/navigation';
+    import { goto, invalidateAll } from '$app/navigation';
     import { navigating, page } from '$app/stores';
     import Tooltip from "$lib/components/Tooltip.svelte";
     import DemoBanner from "$lib/components/DemoBanner.svelte";
@@ -34,6 +42,8 @@
     import gameResultsStore, { type GameResult } from '$lib/stores/gameResultsStore';
     import CloudSyncModal from "$lib/components/CloudSyncModal.svelte";
     import DockerSettingsModal from "$lib/components/DockerSettingsModal.svelte";
+    import BackgroundImageModal from "$lib/components/BackgroundImageModal.svelte";
+    import backgroundImage from "$lib/stores/backgroundImage";
     import UpdatePromptModal from "$lib/components/UpdatePromptModal.svelte";
     import {
         APP_UPDATE_RELEASES_URL,
@@ -89,6 +99,7 @@
     let manageProblemsError = '';
     let showCliSettings = false;
     let showDockerSettings = false;
+    let showBackgroundSettings = false;
     let dockerConnected = false;
     let dockerStatusChecking = false;
     let cliSettingsCard: HTMLElement | null = null;
@@ -366,7 +377,10 @@
         const url = new URL(window.location.href);
         if (!url.searchParams.has('course')) {
             const saved = localStorage.getItem(COURSE_STORAGE_KEY);
-            if (saved && courses.some(c => c.id === saved)) {
+            if (saved) rememberCourseCookie(saved);
+            // The server normally picks this course already (cookie); only
+            // redirect for older sessions that predate the cookie.
+            if (saved && saved !== selectedCourseId && courses.some(c => c.id === saved)) {
                 goto(`/?course=${encodeURIComponent(saved)}`, { replaceState: true });
             }
         }
@@ -491,11 +505,67 @@
 
     const COURSE_STORAGE_KEY = 'selected-course';
 
+    // Mirror of the localStorage selection the server can read, so `/`
+    // (e.g. "back" from a problem) renders the last course directly instead
+    // of rendering Blind 75 and then redirecting (#263).
+    function rememberCourseCookie(courseId: string) {
+        document.cookie = `cojudge_course=${encodeURIComponent(courseId)}; path=/; max-age=31536000; samesite=lax`;
+    }
+
+    // Built-in sets the user hid (Plugins page); when none are left visible
+    // the empty state below offers to turn one back on.
+    $: disabledCourses = (data?.disabledCourses ?? []) as { id: string; title: string }[];
+    let enablingCourseId: string | null = null;
+    let enableCourseError = '';
+
+    async function enableBuiltinCourse(courseId: string, title: string) {
+        if (enablingCourseId) return;
+        enablingCourseId = courseId;
+        enableCourseError = '';
+        try {
+            const response = await fetch('/api/plugins', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'enableCourse', id: courseId })
+            });
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(result?.error || `Could not enable ${title}`);
+            // Server re-picks the course (hidden Blind 75 falls back to the
+            // first visible set); the cookie mirror follows on select.
+            await invalidateAll();
+        } catch (err: any) {
+            enableCourseError = err?.message ? `Could not enable ${title}: ${err.message}` : `Could not enable ${title}`;
+        } finally {
+            enablingCourseId = null;
+        }
+    }
+
     // Persist course selection to localStorage
     function selectCourse(courseId: string) {
         showBookmarks = false;
-        if (browser) localStorage.setItem(COURSE_STORAGE_KEY, courseId);
+        if (browser) {
+            localStorage.setItem(COURSE_STORAGE_KEY, courseId);
+            rememberCourseCookie(courseId);
+        }
+        // Already-visited course: switch instantly from memory. The link's
+        // normal navigation still runs and refreshes it in the background.
+        if (courseCache.has(courseId)) optimisticCourseId = courseId;
     }
+
+    let optimisticCourseId: string | null = null;
+    $: if (data?.selectedCourseId) {
+        courseCache.set(data.selectedCourseId, {
+            id: data.selectedCourseId,
+            info: data.selectedCourseInfo,
+            problems: (data.problems ?? []) as Problem[]
+        });
+        optimisticCourseId = null;
+    }
+    $: view = (optimisticCourseId && courseCache.get(optimisticCourseId)) || {
+        id: data?.selectedCourseId ?? null,
+        info: data?.selectedCourseInfo ?? null,
+        problems: (data?.problems ?? []) as Problem[]
+    };
 
     // Pending course-tab navigation (SvelteKit client nav waits for
     // __data.json, which can take seconds on slow connections). Shows a
@@ -505,7 +575,11 @@
     $: pendingCourseId = isCourseNavigating
         ? ($navigating?.to?.url?.searchParams?.get('course') ?? null)
         : null;
-    $: isTabPending = (courseId: string) => isCourseNavigating && pendingCourseId === courseId;
+    // A cached course is already the requested content, even while its
+    // background navigation is refreshing the server data.
+    $: isCourseContentStale = isCourseNavigating && pendingCourseId !== view.id;
+    $: isTabPending = (courseId: string) =>
+        isCourseNavigating && pendingCourseId === courseId && optimisticCourseId !== courseId;
 
     // Selected course data from the server loader
     let courses: CourseSummary[] = [];
@@ -547,10 +621,13 @@
         draggedCourseId = null;
         dropTarget = null;
     }
-    $: selectedCourseId = data?.selectedCourseId ?? null;
-    $: selectedCourseProblems = (data?.problems ?? []) as Problem[];
-    $: courseDescription = data?.selectedCourseInfo?.description ?? "";
-    $: categoryOrder = data?.selectedCourseInfo?.["category-order"] ?? [];
+    $: selectedCourseId = view.id;
+    $: selectedCourseProblems = view.problems;
+    $: courseDescription = view.info?.description ?? "";
+    $: categoryOrder = view.info?.["category-order"] ?? [];
+    // Course-provided display names for category keys (courseinfo.json "category-labels").
+    let categoryLabels: Record<string, string> = {};
+    $: categoryLabels = view.info?.["category-labels"] ?? {};
     $: hasCustomContent =
         courses.some((c) => c.source === 'custom') ||
         selectedCourseProblems.some((p) => p.source === 'custom');
@@ -674,14 +751,25 @@
 
     let totalProblems = 0;
     let solvedCount = 0;
+    // Per-difficulty solved/total for the current course (#256).
+    const DIFFICULTIES = ['Easy', 'Medium', 'Hard'] as const;
+    let difficultyProgress: { label: string; solved: number; total: number }[] = [];
     $: (function computeOverall() {
         const source = (typeof baseProblems !== 'undefined' ? baseProblems : selectedCourseProblems) as Problem[];
         totalProblems = source.length;
         let done = 0;
+        const byDifficulty = DIFFICULTIES.map((label) => ({ label, solved: 0, total: 0 }));
         for (const p of source) {
-            if (checkMap[p.id]) done++;
+            const solved = !!checkMap[p.id];
+            if (solved) done++;
+            const bucket = byDifficulty.find((d) => d.label.toLowerCase() === p.difficulty?.toLowerCase());
+            if (bucket) {
+                bucket.total++;
+                if (solved) bucket.solved++;
+            }
         }
         solvedCount = done;
+        difficultyProgress = byDifficulty.filter((d) => d.total > 0);
     })();
 
     function downloadProgressBackup(data: Record<string, unknown>) {
@@ -803,6 +891,7 @@
             await tauriInternals?.invoke('new_window');
         } catch (error) {
             console.error('Failed to open a new window:', error);
+            showImportNotice(`Failed to open a new window: ${normalizeUpdateErrorMessage(error)}`, true);
         }
     }
 
@@ -999,7 +1088,7 @@
             return;
         }
         // Note: Docker settings modal handles its own Escape/Tab via DockerSettingsModal.
-        if (showDockerSettings) return;
+        if (showDockerSettings || showBackgroundSettings) return;
         if (showUpdatePrompt && event.key === 'Escape') {
             // The install keeps running in the background; the dialog must
             // stay dismissible so it can never trap the user on this screen.
@@ -1326,6 +1415,17 @@
         } finally {
             dockerStatusChecking = false;
         }
+    }
+
+    function openBackgroundSettings() {
+        showDropdown = false;
+        showBackgroundSettings = true;
+    }
+
+    async function closeBackgroundSettings() {
+        showBackgroundSettings = false;
+        await tick();
+        dropdownToggleButton?.focus();
     }
 
     async function closeDockerSettings() {
@@ -1935,6 +2035,24 @@
                     <button
                         class="dropdown-item"
                         role="menuitem"
+                        onclick={openBackgroundSettings}
+                        title="Show your own image behind Cojudge"
+                    >
+                        <span class="dropdown-item-content">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                                <circle cx="9" cy="9" r="2"></circle>
+                                <path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"></path>
+                            </svg>
+                            Background image
+                        </span>
+                        <span class:configured={!!$backgroundImage.image} class="firebase-menu-status">
+                            {$backgroundImage.image ? 'On' : 'Off'}
+                        </span>
+                    </button>
+                    <button
+                        class="dropdown-item"
+                        role="menuitem"
                         onclick={() => void openUpdateFromMenu()}
                         title={isDesktopMode ? 'Check GitHub Releases for a newer Cojudge build' : 'Open Cojudge on GitHub'}
                     >
@@ -2138,6 +2256,7 @@
             </div>
         </div>
     {/if}
+    <BackgroundImageModal open={showBackgroundSettings} onClose={closeBackgroundSettings} />
     {#if showDockerSettings && isDesktopMode && !$page.data.isDemoSite}
         <DockerSettingsModal open={showDockerSettings} onClose={closeDockerSettings} onSaved={handleDockerSaved} />
     {/if}
@@ -2363,6 +2482,8 @@
                 ondrop={onTabDrop}
                 ondragend={onTabDragEnd}
                 href={`/?course=${encodeURIComponent(course.id)}`}
+                data-sveltekit-noscroll
+                data-sveltekit-keepfocus
                 aria-current={!showBookmarks && course.id === selectedCourseId ? "page" : undefined}
                 aria-disabled={isTabPending(course.id) ? 'true' : undefined}
                 onclick={() => selectCourse(course.id)}
@@ -2383,6 +2504,28 @@
             >Bookmarks ({bookmarkCount})</button>
         {/if}
     </nav>
+    {#if courses.length === 0 && !showBookmarks}
+        <div class="empty-courses" role="status">
+            <h2>No problem sets enabled</h2>
+            <p>Every problem set is hidden, so there is nothing to solve yet. Turn one back on:</p>
+            {#if disabledCourses.length > 0}
+                <div class="empty-courses-actions">
+                    {#each disabledCourses as course (course.id)}
+                        <button
+                            class="btn"
+                            type="button"
+                            disabled={enablingCourseId !== null}
+                            onclick={() => void enableBuiltinCourse(course.id, course.title)}
+                        >{enablingCourseId === course.id ? 'Enabling…' : `Enable ${course.title}`}</button>
+                    {/each}
+                </div>
+            {/if}
+            {#if enableCourseError}
+                <p class="modal-error" role="alert">{enableCourseError}</p>
+            {/if}
+            <p>Installed plugin packs show up here too. <a href="/plugins">Open Plugins</a></p>
+        </div>
+    {/if}
     {#if hasCustomContent || hasModifiedContent}
         <div class="source-legend" aria-label="Legend for custom content labels">
             {#if hasCustomContent}
@@ -2396,7 +2539,8 @@
             {/if}
         </div>
     {/if}
-    <div class="intro" class:stale={isCourseNavigating} aria-busy={isCourseNavigating || undefined}>
+    {#if courses.length > 0 || showBookmarks}
+    <div class="intro" class:stale={isCourseContentStale} aria-busy={isCourseContentStale || undefined}>
         <!-- Overall progress at top of intro -->
         <div class="overall">
             <div class="overall-count" aria-live="polite">
@@ -2415,6 +2559,16 @@
                 ></div>
             </div>
         </div>
+        {#if difficultyProgress.length > 0}
+            <div class="difficulty-progress" aria-label="Solved by difficulty">
+                {#each difficultyProgress as d (d.label)}
+                    <span class="difficulty-stat {d.label.toLowerCase()}">
+                        <span class="difficulty-stat-label">{d.label}</span>
+                        {d.solved} / {d.total}
+                    </span>
+                {/each}
+            </div>
+        {/if}
         {#if showBookmarks}
             <p>Problems you bookmarked for later. Toggle the bookmark icon next to any problem to add or remove it here.</p>
         {:else}
@@ -2422,7 +2576,7 @@
         {/if}
     </div>
 
-    <div class="search-container" class:stale={isCourseNavigating}>
+    <div class="search-container" class:stale={isCourseContentStale}>
         <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
@@ -2447,6 +2601,7 @@
             </button>
         {/if}
     </div>
+    {/if}
 
     {#if showGamePopup}
         <GameModePopup
@@ -2470,9 +2625,9 @@
         const rb = orderMap[b] ?? Number.POSITIVE_INFINITY;
         if (ra !== rb) return ra - rb;
         // fallback stable sort by pretty name
-        return pretty(a).localeCompare(pretty(b));
+        return (categoryLabels[a] ?? pretty(a)).localeCompare(categoryLabels[b] ?? pretty(b));
     }) as key}
-        <div class="group" class:stale={isCourseNavigating}>
+        <div class="group" class:stale={isCourseContentStale}>
             <button
                 class="group-header {isGroupOpenMap[key] ? 'open' : ''}"
                 onclick={() => toggleGroup(key)}
@@ -2482,7 +2637,7 @@
                     <span class="chevron"
                         >{isGroupOpenMap[key] ? "▾" : "▸"}</span
                     >
-                    <span class="group-title">{pretty(key)}</span>
+                    <span class="group-title">{categoryLabels[key] ?? pretty(key)}</span>
                 </div>
                 <div class="group-right">
                     <span class="group-count"
@@ -2689,6 +2844,27 @@
         animation: intro-fade 0.35s ease-out both;
     }
 
+    /* No visible problem sets: replaces the intro/search/groups below. */
+    .empty-courses {
+        margin: var(--spacing-3) 0 var(--spacing-4);
+        padding: var(--spacing-4);
+        background: var(--color-surface);
+        border: 1px solid var(--color-border, #e5e7eb);
+        border-radius: var(--border-radius-lg);
+        color: var(--color-text);
+        line-height: 1.65;
+    }
+    .empty-courses h2 {
+        margin: 0 0 var(--spacing-2);
+        font-size: 1.25rem;
+    }
+    .empty-courses-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--spacing-2);
+        margin: var(--spacing-3) 0;
+    }
+
     .overall {
         display: flex;
         align-items: center;
@@ -2702,6 +2878,26 @@
         min-width: 72px;
         text-align: center;
     }
+    .difficulty-progress {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--spacing-3);
+        margin: calc(-1 * var(--spacing-1)) 0 var(--spacing-3);
+        font-size: 0.85rem;
+        color: var(--color-text);
+    }
+    .difficulty-stat {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-variant-numeric: tabular-nums;
+    }
+    .difficulty-stat-label {
+        font-weight: 600;
+    }
+    .difficulty-stat.easy .difficulty-stat-label { color: var(--color-easy); }
+    .difficulty-stat.medium .difficulty-stat-label { color: var(--color-medium); }
+    .difficulty-stat.hard .difficulty-stat-label { color: var(--color-hard); }
     .intro-progressbar {
         position: relative;
         flex: 1 1 auto;
@@ -2890,6 +3086,12 @@
     .btn:disabled {
         opacity: 0.6;
         cursor: not-allowed;
+    }
+    /* --color-btn is usually unset (transparent); keep the header buttons solid over a
+       background image. Scoped so styled buttons (e.g. the primary Done) keep their colours. */
+    :global(html[data-bg-image]) .playground-btn,
+    :global(html[data-bg-image]) .dropdown-trigger {
+        background: var(--color-btn, var(--color-bg));
     }
     .hidden-file-input { display: none; }
     .home-modal-shell {

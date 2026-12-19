@@ -22,6 +22,15 @@ const blind75Info: CourseInfo = {
 };
 
 describe('course catalog', () => {
+    it('parses optional category-labels and rejects malformed ones', () => {
+        const parsed = parseCourseInfo({ ...blind75Info, 'category-labels': { array: ' Arrays & Hashing ' } });
+        expect(parsed?.['category-labels']).toEqual({ array: 'Arrays & Hashing' });
+        expect(parseCourseInfo(blind75Info)).not.toHaveProperty('category-labels');
+        expect(parseCourseInfo({ ...blind75Info, 'category-labels': ['Arrays'] })).toBeNull();
+        expect(parseCourseInfo({ ...blind75Info, 'category-labels': { array: '' } })).toBeNull();
+        expect(parseCourseInfo({ ...blind75Info, 'category-labels': { array: 3 } })).toBeNull();
+    });
+
     it('discovers only valid, safely named course entries', async () => {
         const coursesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cojudge-courses-'));
         try {
@@ -56,6 +65,16 @@ describe('course catalog', () => {
         expect(selectCourse(courses, '../../problems')?.id).toBe('blind75');
         expect(selectCourse(courses, 'missing')?.id).toBe('blind75');
         expect(selectCourse(courses, null)?.id).toBe('blind75');
+    });
+
+    it('falls back to the first visible course when Blind 75 is hidden or absent', () => {
+        const courses: Course[] = [
+            { id: 'nc150', info: { ...blind75Info, title: 'NeetCode 150' } }
+        ];
+
+        expect(selectCourse(courses, 'blind75')?.id).toBe('nc150');
+        expect(selectCourse(courses, null)?.id).toBe('nc150');
+        expect(selectCourse([], 'blind75')).toBeNull();
     });
 
     it('returns only listed problems in course category order', () => {
